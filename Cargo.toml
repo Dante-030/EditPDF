@@ -1,0 +1,61 @@
+[workspace]
+resolver = "2"
+members = [
+    "crates/editpdf-model",
+    "crates/editpdf-import",
+    "crates/editpdf-text",
+    "crates/editpdf-render",
+    "crates/editpdf-export",
+    "crates/editpdf-app",
+]
+
+[workspace.package]
+version = "0.1.0"
+edition = "2024"
+license = "MIT OR Apache-2.0"
+authors = ["EditPDF Contributors"]
+
+[workspace.dependencies]
+# Internal crates
+editpdf-model = { path = "crates/editpdf-model" }
+editpdf-import = { path = "crates/editpdf-import" }
+editpdf-text = { path = "crates/editpdf-text" }
+editpdf-render = { path = "crates/editpdf-render" }
+editpdf-export = { path = "crates/editpdf-export" }
+
+# Core utilities
+thiserror = "2"
+tracing = "0.1"
+tracing-subscriber = { version = "0.3", features = ["env-filter"] }
+serde = { version = "1", features = ["derive"] }
+
+# Geometry & 2D
+kurbo = "0.11"
+tiny-skia = "0.11"
+
+# PDF stack (100% Pure Rust)
+hayro = "0.9"
+hayro-syntax = "0.9"
+hayro-interpret = "0.10"
+lopdf = "0.47"
+pdf-writer = "0.16"
+
+# Text, shaping & font subsetting
+parley = "0.14"
+fontique = "0.14"
+subsetter = "0.2"
+
+# GUI
+eframe = "0.38"
+egui = "0.38"
+
+# Concurrency & OS integration
+rayon = "1.10"
+crossbeam-channel = "0.5"
+rfd = "0.15"
+
+[workspace.lints.rust]
+unsafe_code = "forbid"
+
+[workspace.lints.clippy]
+all = "warn"

@@ -1,0 +1,228 @@
+//! Core in-memory document model, scene graph, provenance tracking, and undo/redo commands
+//! for EditPDF.
+
+pub mod command;
+pub mod document;
+pub mod error;
+pub mod page;
+pub mod scene;
+pub mod table;
+pub mod vector;
+
+pub use command::{DeleteNodeCommand, EditCommand, MoveNodeCommand, UndoRedoStack};
+pub use document::{
+    Document, DocumentMetadata, FontResource, FontResourceId, ImageResource, ImageResourceId,
+    ResourceStore, SecurityState,
+};
+pub use error::ModelError;
+pub use page::{Page, PageId, PageState, Rotation, StreamOrigin};
+pub use scene::{
+    Color, GroupNode, ImageNode, NodeId, Paragraph, ReflowMode, SceneNode, TextAlign,
+    TextBlockNode, TextRun, TextStyle,
+};
+pub use table::{BorderStyle, CellBorders, CellPadding, TableCell, TableNode};
+pub use vector::{
+    AnchorPoint, EditableSubpath, LineCap, LineJoin, Paint, StrokeStyle, VectorPathNode,
+};
+
+#[cfg(test)]
+mod tests {
+    use kurbo::{Affine, PathEl, Point, Rect};
+
+    use super::*;
+
+    fn sample_text_node(id: u64, origin_op: usize) -> SceneNode {
+        SceneNode::TextBlock(TextBlockNode {
+            id: NodeId(id),
+            origin: Some(StreamOrigin {
+                content_stream_index: 0,
+                op_range: origin_op..(origin_op + 3),
+                xobject_path: Vec::new(),
+            }),
+            dirty: false,
+            bounds: Rect::new(10.0, 20.0, 200.0, 60.0),
+            transform: Affine::IDENTITY,
+            paragraphs: vec![Paragraph {
+                runs: vec![TextRun {
+                    text: String::from("Hello EditPDF"),
+                    style: TextStyle::default(),
+                }],
+                ..Paragraph::default()
+            }],
+            reflow_mode: ReflowMode::AutoWrap,
+        })
+    }
+
+    fn sample_document() -> Document {
+        let mut doc = Document::new_empty();
+        let mut page = Page::new_from_source(PageId(1), 0, Rect::new(0.0, 0.0, 595.0, 842.0));
+        page.state = PageState::Loaded;
+        page.nodes.push(sample_text_node(10, 0));
+        page.nodes.push(sample_text_node(20, 10));
+        page.nodes.push(sample_text_node(30, 20));
+        doc.pages.push(page);
+        doc
+    }
+
+    #[test]
+    fn move_node_command_apply_and_revert() {
+        let mut doc = sample_document();
+
+        doc.execute_command(Box::new(MoveNodeCommand::new(
+            PageId(1),
+            NodeId(20),
+            15.0,
+            -25.0,
+        )))
+        .expect("move should succeed");
+
+        let page = doc.page(PageId(1)).expect("page exists");
+        assert_eq!(page.state, PageState::Dirty);
+        let node = page.node(NodeId(20)).expect("node exists");
+        assert!(node.is_dirty());
+        if let SceneNode::TextBlock(tb) = node {
+            let coeffs = tb.transform.as_coeffs();
+            assert!((coeffs[4] - 15.0).abs() < 1e-9);
+            assert!((coeffs[5] - (-25.0)).abs() < 1e-9);
+        } else {
+            panic!("expected TextBlock");
+        }
+
+        doc.undo().expect("undo should succeed");
+
+        let page = doc.page(PageId(1)).expect("page exists");
+        assert_eq!(page.state, PageState::Loaded);
+        let node = page.node(NodeId(20)).expect("node exists");
+        assert!(!node.is_dirty());
+        if let SceneNode::TextBlock(tb) = node {
+            let coeffs = tb.transform.as_coeffs();
+            assert!(coeffs[4].abs() < 1e-9);
+            assert!(coeffs[5].abs() < 1e-9);
+        } else {
+            panic!("expected TextBlock");
+        }
+    }
+
+    #[test]
+    fn delete_node_command_restores_z_order_and_removed_origins() {
+        let mut doc = sample_document();
+
+        doc.execute_command(Box::new(DeleteNodeCommand::new(PageId(1), NodeId(20))))
+            .expect("delete should succeed");
+
+        {
+            let page = doc.page(PageId(1)).expect("page exists");
+            assert_eq!(page.state, PageState::Dirty);
+            let ids: Vec<NodeId> = page.nodes.iter().map(SceneNode::id).collect();
+            assert_eq!(ids, vec![NodeId(10), NodeId(30)]);
+            assert_eq!(page.removed_origins.len(), 1);
+            assert_eq!(page.removed_origins[0].op_range, 10..13);
+        }
+
+        doc.undo().expect("undo delete should succeed");
+
+        {
+            let page = doc.page(PageId(1)).expect("page exists");
+            assert_eq!(page.state, PageState::Loaded);
+            let ids: Vec<NodeId> = page.nodes.iter().map(SceneNode::id).collect();
+            assert_eq!(ids, vec![NodeId(10), NodeId(20), NodeId(30)]);
+            assert!(page.removed_origins.is_empty());
+        }
+
+        doc.redo().expect("redo delete should succeed");
+
+        {
+            let page = doc.page(PageId(1)).expect("page exists");
+            assert_eq!(page.state, PageState::Dirty);
+            let ids: Vec<NodeId> = page.nodes.iter().map(SceneNode::id).collect();
+            assert_eq!(ids, vec![NodeId(10), NodeId(30)]);
+            assert_eq!(page.removed_origins.len(), 1);
+        }
+    }
+
+    #[test]
+    fn undo_redo_stack_invalidates_redo_on_new_command() {
+        let mut doc = sample_document();
+
+        doc.execute_command(Box::new(MoveNodeCommand::new(
+            PageId(1),
+            NodeId(10),
+            5.0,
+            0.0,
+        )))
+        .expect("first move");
+        doc.execute_command(Box::new(MoveNodeCommand::new(
+            PageId(1),
+            NodeId(10),
+            5.0,
+            0.0,
+        )))
+        .expect("second move");
+
+        assert_eq!(doc.history.undo_len(), 2);
+        assert!(!doc.can_redo());
+
+        doc.undo().expect("undo second move");
+        assert_eq!(doc.history.undo_len(), 1);
+        assert_eq!(doc.history.redo_len(), 1);
+        assert!(doc.can_redo());
+
+        // Executing a new command must clear the redo stack.
+        doc.execute_command(Box::new(MoveNodeCommand::new(
+            PageId(1),
+            NodeId(30),
+            0.0,
+            10.0,
+        )))
+        .expect("third move");
+
+        assert_eq!(doc.history.undo_len(), 2);
+        assert_eq!(doc.history.redo_len(), 0);
+        assert!(!doc.can_redo());
+        assert!(matches!(doc.redo(), Err(ModelError::NothingToRedo)));
+    }
+
+    #[test]
+    fn editable_subpath_to_bez_path_lines_and_curves() {
+        // Closed polygon with straight edges.
+        let triangle = EditableSubpath {
+            points: vec![
+                AnchorPoint::corner(Point::new(0.0, 0.0)),
+                AnchorPoint::corner(Point::new(10.0, 0.0)),
+                AnchorPoint::corner(Point::new(5.0, 10.0)),
+            ],
+            closed: true,
+        };
+        let tri_path = triangle.to_bez_path();
+        assert_eq!(
+            tri_path.elements(),
+            &[
+                PathEl::MoveTo(Point::new(0.0, 0.0)),
+                PathEl::LineTo(Point::new(10.0, 0.0)),
+                PathEl::LineTo(Point::new(5.0, 10.0)),
+                PathEl::ClosePath,
+            ]
+        );
+
+        // Open cubic Bézier segment.
+        let curve = EditableSubpath {
+            points: vec![
+                AnchorPoint::smooth(Point::new(0.0, 0.0), None, Some(Point::new(0.0, 10.0))),
+                AnchorPoint::smooth(Point::new(20.0, 0.0), Some(Point::new(20.0, 10.0)), None),
+            ],
+            closed: false,
+        };
+        let curve_path = curve.to_bez_path();
+        assert_eq!(
+            curve_path.elements(),
+            &[
+                PathEl::MoveTo(Point::new(0.0, 0.0)),
+                PathEl::CurveTo(
+                    Point::new(0.0, 10.0),
+                    Point::new(20.0, 10.0),
+                    Point::new(20.0, 0.0),
+                ),
+            ]
+        );
+    }
+}

@@ -1,0 +1,17 @@
+[package]
+name = "editpdf-app"
+description = "Desktop WYSIWYG GUI application for EditPDF (100% Pure Rust, Offline)"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+authors.workspace = true
+
+[lints]
+workspace = true
+
+[dependencies]
+eframe = { workspace = true }
+egui = { workspace = true }
+tracing = { workspace = true }
+tracing-subscriber = { workspace = true }
+rfd = { workspace = true }
