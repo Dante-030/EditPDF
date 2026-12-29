@@ -41,7 +41,7 @@ cargo run --release -p editpdf-app
 ```powershell
 .\scripts\package-windows.ps1
 ```
-Lo script compila `editpdf-app` in modalità release, include `README.md` e `ARCHITECTURE.md` e genera l'archivio `dist/EditPDF-v0.1.0-windows-x86_64.zip`.
+Lo script compila `editpdf-app` in modalità release, include `README.md` e `ARCHITECTURE.md` e genera l'archivio `dist/EditPDF-v0.1.1-windows-x86_64.zip`.
 
 ---
 
