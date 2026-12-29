@@ -22,7 +22,9 @@ const MIN_SEGMENT_LEN: f64 = 4.0;
 /// Minimum overall width and height (in PDF points) for a detected table grid.
 const MIN_GRID_SPAN: f64 = 10.0;
 /// Minimum fraction of the candidate grid span that a clustered gridline must cover.
-const MIN_LINE_COVERAGE_RATIO: f64 = 0.25;
+const MIN_LINE_COVERAGE_RATIO: f64 = 0.55;
+/// Maximum height (in PDF points) of any single row in a candidate table grid.
+const MAX_ROW_HEIGHT: f64 = 350.0;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum Orientation {
@@ -126,6 +128,15 @@ pub fn detect_tables(nodes: &mut Vec<SceneNode>) {
                     table_absorbed.push(idx);
                 }
             }
+        }
+
+        let populated_cells = cell_blocks
+            .iter()
+            .flat_map(|row| row.iter())
+            .filter(|entries| !entries.is_empty())
+            .count();
+        if populated_cells < 2 {
+            continue;
         }
 
         table_absorbed.sort_unstable();
@@ -393,8 +404,13 @@ fn build_grid_candidate(segments: &[AxisSegment]) -> Option<GridCandidate> {
         }
     }
 
-    let has_enough_cells = (xs.len() >= 3 && ys.len() >= 2) || (xs.len() >= 2 && ys.len() >= 3);
-    if !has_enough_cells {
+    // Require a true 2D grid (at least 2 rows and 2 columns, i.e. >= 3 gridlines each).
+    if xs.len() < 3 || ys.len() < 3 {
+        return None;
+    }
+
+    // Reject grids with giant half-page decorative rows.
+    if ys.windows(2).any(|w| (w[1] - w[0]) > MAX_ROW_HEIGHT) {
         return None;
     }
 
@@ -578,5 +594,68 @@ mod tests {
         assert_eq!(cell_text(&table.cells[0][1]), "R0C1");
         assert_eq!(cell_text(&table.cells[1][0]), "R1C0");
         assert_eq!(cell_text(&table.cells[1][1]), "R1C1");
+    }
+
+    #[test]
+    fn ignores_decorative_outer_page_frame() {
+        // Case 1: 2x2 outer page frame with a giant row (> MAX_ROW_HEIGHT = 350pt).
+        let mut tall_frame_nodes = vec![
+            // Horizontal lines at y = 40, 100, 750 (row heights: 60pt, 650pt)
+            make_line(1, 0, Point::new(40.0, 40.0), Point::new(550.0, 40.0)),
+            make_line(2, 1, Point::new(40.0, 100.0), Point::new(550.0, 100.0)),
+            make_line(3, 2, Point::new(40.0, 750.0), Point::new(550.0, 750.0)),
+            // Vertical lines at x = 40, 300, 550
+            make_line(4, 3, Point::new(40.0, 40.0), Point::new(40.0, 750.0)),
+            make_line(5, 4, Point::new(300.0, 40.0), Point::new(300.0, 750.0)),
+            make_line(6, 5, Point::new(550.0, 40.0), Point::new(550.0, 750.0)),
+            // Enclosed cover-page text blocks
+            make_text(7, 6, "Title", Rect::new(60.0, 55.0, 200.0, 85.0)),
+            make_text(8, 7, "Subtitle", Rect::new(320.0, 55.0, 480.0, 85.0)),
+            make_text(9, 8, "Body Left", Rect::new(60.0, 200.0, 220.0, 240.0)),
+            make_text(10, 9, "Body Right", Rect::new(320.0, 200.0, 480.0, 240.0)),
+        ];
+
+        detect_tables(&mut tall_frame_nodes);
+
+        assert_eq!(tall_frame_nodes.len(), 10);
+        assert!(
+            tall_frame_nodes
+                .iter()
+                .all(|n| !matches!(n, SceneNode::Table(_)))
+        );
+        assert_eq!(
+            tall_frame_nodes
+                .iter()
+                .filter(|n| matches!(n, SceneNode::TextBlock(_)))
+                .count(),
+            4
+        );
+
+        // Case 2: 2x2 decorative vector frame with fewer than 2 populated cells.
+        let mut sparse_frame_nodes = vec![
+            make_line(11, 0, Point::new(50.0, 100.0), Point::new(250.0, 100.0)),
+            make_line(12, 1, Point::new(50.0, 130.0), Point::new(250.0, 130.0)),
+            make_line(13, 2, Point::new(50.0, 160.0), Point::new(250.0, 160.0)),
+            make_line(14, 3, Point::new(50.0, 100.0), Point::new(50.0, 160.0)),
+            make_line(15, 4, Point::new(150.0, 100.0), Point::new(150.0, 160.0)),
+            make_line(16, 5, Point::new(250.0, 100.0), Point::new(250.0, 160.0)),
+            make_text(17, 6, "Only One Cell", Rect::new(60.0, 108.0, 110.0, 122.0)),
+        ];
+
+        detect_tables(&mut sparse_frame_nodes);
+
+        assert_eq!(sparse_frame_nodes.len(), 7);
+        assert!(
+            sparse_frame_nodes
+                .iter()
+                .all(|n| !matches!(n, SceneNode::Table(_)))
+        );
+        assert_eq!(
+            sparse_frame_nodes
+                .iter()
+                .filter(|n| matches!(n, SceneNode::TextBlock(_)))
+                .count(),
+            1
+        );
     }
 }

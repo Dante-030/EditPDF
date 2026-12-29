@@ -1025,7 +1025,9 @@ dependencies = [
 name = "editpdf-export"
 version = "0.1.0"
 dependencies = [
+ "editpdf-import",
  "editpdf-model",
+ "editpdf-render",
  "editpdf-text",
  "kurbo",
  "lopdf",
@@ -1064,6 +1066,7 @@ dependencies = [
  "editpdf-model",
  "hayro",
  "kurbo",
+ "rayon",
  "thiserror 2.0.27",
  "tiny-skia",
  "tracing",

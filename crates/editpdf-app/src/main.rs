@@ -1,6 +1,7 @@
 //! Desktop WYSIWYG GUI entry point for EditPDF (100% Pure Rust, Offline).
 
 mod app;
+mod autosave;
 
 use tracing_subscriber::EnvFilter;
 
@@ -20,9 +21,17 @@ fn main() -> eframe::Result {
         ..eframe::NativeOptions::default()
     };
 
+    let initial_file = std::env::args_os().nth(1).map(std::path::PathBuf::from);
+
     eframe::run_native(
         "EditPDF",
         options,
-        Box::new(|_cc| Ok(Box::new(app::EditPdfApp::default()))),
+        Box::new(move |cc| {
+            let mut app = app::EditPdfApp::default();
+            if let Some(path) = initial_file {
+                app.open_pdf_path(path, &cc.egui_ctx);
+            }
+            Ok(Box::new(app))
+        }),
     )
 }

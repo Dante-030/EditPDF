@@ -154,6 +154,7 @@ pub struct MoveNodeCommand {
     pub dy: f64,
     previous_node_dirty: Option<bool>,
     previous_page_state: Option<PageState>,
+    added_redacted_rect: bool,
 }
 
 impl MoveNodeCommand {
@@ -167,6 +168,7 @@ impl MoveNodeCommand {
             dy,
             previous_node_dirty: None,
             previous_page_state: None,
+            added_redacted_rect: false,
         }
     }
 }
@@ -178,16 +180,31 @@ impl EditCommand for MoveNodeCommand {
             .ok_or(ModelError::PageNotFound(self.page_id))?;
         let prev_page_state = page.state;
 
-        let node = page
-            .node_mut(self.node_id)
-            .ok_or(ModelError::NodeNotFound {
-                page_id: self.page_id,
-                node_id: self.node_id,
-            })?;
-        let prev_dirty = node.is_dirty();
+        let (prev_dirty, orig_rect) = {
+            let node = page
+                .node_mut(self.node_id)
+                .ok_or(ModelError::NodeNotFound {
+                    page_id: self.page_id,
+                    node_id: self.node_id,
+                })?;
+            let prev_dirty = node.is_dirty();
+            let is_hollow_vector = matches!(node, SceneNode::VectorPath(vp) if vp.fill.is_none());
+            let orig_rect = if !prev_dirty && !is_hollow_vector && node.origin().is_some() {
+                node.bounds()
+            } else {
+                None
+            };
+            node.translate(self.dx, self.dy);
+            node.set_dirty(true);
+            (prev_dirty, orig_rect)
+        };
 
-        node.translate(self.dx, self.dy);
-        node.set_dirty(true);
+        if let Some(rect) = orig_rect {
+            page.redacted_rects.push(rect);
+            self.added_redacted_rect = true;
+        } else {
+            self.added_redacted_rect = false;
+        }
         page.mark_dirty();
 
         self.previous_node_dirty = Some(prev_dirty);
@@ -210,6 +227,10 @@ impl EditCommand for MoveNodeCommand {
         if let Some(prev_dirty) = self.previous_node_dirty.take() {
             node.set_dirty(prev_dirty);
         }
+        if self.added_redacted_rect {
+            page.redacted_rects.pop();
+            self.added_redacted_rect = false;
+        }
         if let Some(prev_state) = self.previous_page_state.take() {
             page.state = prev_state;
         }
@@ -230,6 +251,7 @@ pub struct DeleteNodeCommand {
     removed_node: Option<SceneNode>,
     removed_index: Option<usize>,
     added_origins_count: usize,
+    added_redacted_rect: bool,
     previous_page_state: Option<PageState>,
 }
 
@@ -243,6 +265,7 @@ impl DeleteNodeCommand {
             removed_node: None,
             removed_index: None,
             added_origins_count: 0,
+            added_redacted_rect: false,
             previous_page_state: None,
         }
     }
@@ -264,8 +287,20 @@ impl EditCommand for DeleteNodeCommand {
         let node = page.nodes.remove(idx);
         let origins = node.collect_origins();
         let origins_count = origins.len();
+        let is_hollow_vector = matches!(&node, SceneNode::VectorPath(vp) if vp.fill.is_none());
+        let orig_rect = if !is_hollow_vector && node.origin().is_some() {
+            node.bounds()
+        } else {
+            None
+        };
 
         page.removed_origins.extend(origins);
+        if let Some(rect) = orig_rect {
+            page.redacted_rects.push(rect);
+            self.added_redacted_rect = true;
+        } else {
+            self.added_redacted_rect = false;
+        }
         page.mark_dirty();
 
         self.removed_node = Some(node);
@@ -303,6 +338,11 @@ impl EditCommand for DeleteNodeCommand {
             .saturating_sub(self.added_origins_count);
         page.removed_origins.truncate(new_len);
         self.added_origins_count = 0;
+
+        if self.added_redacted_rect {
+            page.redacted_rects.pop();
+            self.added_redacted_rect = false;
+        }
 
         if let Some(prev_state) = self.previous_page_state.take() {
             page.state = prev_state;
@@ -971,6 +1011,7 @@ pub struct EditTextCommand {
     previous_paragraphs: Option<Vec<Paragraph>>,
     previous_node_dirty: Option<bool>,
     previous_page_state: Option<PageState>,
+    added_redacted_rect: bool,
 }
 
 impl EditTextCommand {
@@ -984,6 +1025,7 @@ impl EditTextCommand {
             previous_paragraphs: None,
             previous_node_dirty: None,
             previous_page_state: None,
+            added_redacted_rect: false,
         }
     }
 }
@@ -995,24 +1037,39 @@ impl EditCommand for EditTextCommand {
             .ok_or(ModelError::PageNotFound(self.page_id))?;
         let prev_page_state = page.state;
 
-        let node = page
-            .node_mut(self.node_id)
-            .ok_or(ModelError::NodeNotFound {
-                page_id: self.page_id,
-                node_id: self.node_id,
-            })?;
-        let SceneNode::TextBlock(tb) = node else {
-            return Err(ModelError::CommandFailed(format!(
-                "node {:?} is not a TextBlockNode",
-                self.node_id
-            )));
+        let (prev_paragraphs, prev_dirty, orig_rect) = {
+            let node = page
+                .node_mut(self.node_id)
+                .ok_or(ModelError::NodeNotFound {
+                    page_id: self.page_id,
+                    node_id: self.node_id,
+                })?;
+            let SceneNode::TextBlock(tb) = node else {
+                return Err(ModelError::CommandFailed(format!(
+                    "node {:?} is not a TextBlockNode",
+                    self.node_id
+                )));
+            };
+
+            let prev_paragraphs = tb.paragraphs.clone();
+            let prev_dirty = tb.dirty;
+            let orig_rect = if !prev_dirty && tb.origin.is_some() {
+                Some(tb.transform.transform_rect_bbox(tb.bounds))
+            } else {
+                None
+            };
+
+            tb.paragraphs = self.new_paragraphs.clone();
+            tb.dirty = true;
+            (prev_paragraphs, prev_dirty, orig_rect)
         };
 
-        let prev_paragraphs = tb.paragraphs.clone();
-        let prev_dirty = tb.dirty;
-
-        tb.paragraphs = self.new_paragraphs.clone();
-        tb.dirty = true;
+        if let Some(rect) = orig_rect {
+            page.redacted_rects.push(rect);
+            self.added_redacted_rect = true;
+        } else {
+            self.added_redacted_rect = false;
+        }
         page.mark_dirty();
 
         self.previous_paragraphs = Some(prev_paragraphs);
@@ -1043,6 +1100,10 @@ impl EditCommand for EditTextCommand {
         }
         if let Some(prev_dirty) = self.previous_node_dirty.take() {
             tb.dirty = prev_dirty;
+        }
+        if self.added_redacted_rect {
+            page.redacted_rects.pop();
+            self.added_redacted_rect = false;
         }
         if let Some(prev_state) = self.previous_page_state.take() {
             page.state = prev_state;

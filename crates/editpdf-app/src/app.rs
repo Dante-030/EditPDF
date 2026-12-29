@@ -3,6 +3,9 @@
 use std::collections::{HashMap, HashSet};
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
+use std::time::Instant;
+
+use crate::autosave::{AutoSaveManager, RecoveryInfo};
 
 use editpdf_export::{ExportError, PdfExporter, SaveOptions};
 use editpdf_import::{ImportError, ImportOptions};
@@ -280,10 +283,18 @@ pub struct EditPdfApp {
     live_overlay_texture: Option<egui::TextureHandle>,
     live_overlay_version: u64,
     rendered_live_overlay_key: Option<LiveOverlayKey>,
+
+    autosave: AutoSaveManager,
+    pending_recovery: Option<RecoveryInfo>,
+    dirty_since_autosave: bool,
+    last_autosave: Instant,
+    save_succeeded_cleanly: bool,
 }
 
 impl Default for EditPdfApp {
     fn default() -> Self {
+        let autosave = AutoSaveManager::default_location();
+        let pending_recovery = autosave.find_pending_recovery();
         Self {
             zoom_percent: 100.0,
             current_page: 1,
@@ -323,26 +334,37 @@ impl Default for EditPdfApp {
             live_overlay_texture: None,
             live_overlay_version: 0,
             rendered_live_overlay_key: None,
+            autosave,
+            pending_recovery,
+            dirty_since_autosave: false,
+            last_autosave: Instant::now(),
+            save_succeeded_cleanly: false,
         }
     }
 }
 
 impl EditPdfApp {
-    fn open_pdf_dialog(&mut self, ctx: &egui::Context) {
+    /// Opens a PDF file directly from disk (e.g. from a CLI argument or OS file association).
+    pub fn open_pdf_path(&mut self, path: PathBuf, ctx: &egui::Context) {
+        tracing::info!(path = %path.display(), "File PDF selezionato");
+        match std::fs::read(&path) {
+            Ok(bytes) => {
+                self.try_load_pdf(path, bytes, None, ctx);
+            }
+            Err(err) => {
+                tracing::error!(path = %path.display(), error = %err, "Errore lettura file PDF");
+                self.status_message = format!("Errore lettura file: {err}");
+            }
+        }
+    }
+
+    fn open_pdf_dialog(&mut self, ctx: &egui::Context, frame: &eframe::Frame) {
         if let Some(path) = rfd::FileDialog::new()
+            .set_parent(frame)
             .add_filter("PDF", &["pdf"])
             .pick_file()
         {
-            tracing::info!(path = %path.display(), "File PDF selezionato");
-            match std::fs::read(&path) {
-                Ok(bytes) => {
-                    self.try_load_pdf(path, bytes, None, ctx);
-                }
-                Err(err) => {
-                    tracing::error!(path = %path.display(), error = %err, "Errore lettura file PDF");
-                    self.status_message = format!("Errore lettura file: {err}");
-                }
-            }
+            self.open_pdf_path(path, ctx);
         }
     }
 
@@ -429,10 +451,10 @@ impl EditPdfApp {
         match AsyncRenderWorker::spawn(source_bytes, password) {
             Ok(worker) => {
                 self.render_worker = Some(worker);
-                self.request_all_thumbnails();
                 if total_pages > 0 {
                     self.request_active_page_render();
                 }
+                self.request_all_thumbnails();
                 ctx.request_repaint();
             }
             Err(err) => {
@@ -465,8 +487,8 @@ impl EditPdfApp {
         self.pending_thumbnails.clear();
         self.pending_pages.clear();
         self.invalidate_live_overlay();
-        self.request_all_thumbnails();
         self.request_active_page_render();
+        self.request_all_thumbnails();
     }
 
     fn clear_sub_selection(&mut self) {
@@ -563,6 +585,49 @@ impl EditPdfApp {
         }
     }
 
+    fn resync_render_worker_from_document(&mut self, refresh_thumbnails: bool) {
+        let Some(doc) = self.document.as_ref() else {
+            return;
+        };
+
+        let options = SaveOptions {
+            embed_piece_info: false,
+            atomic_write: false,
+            allow_invalidate_signatures: true,
+        };
+
+        match PdfExporter.export_to_bytes(doc, &options) {
+            Ok(bytes) => match AsyncRenderWorker::spawn(Arc::new(bytes), None) {
+                Ok(worker) => {
+                    self.render_worker = Some(worker);
+                    self.page_textures.clear();
+                    self.pending_pages.clear();
+                    if refresh_thumbnails {
+                        self.thumbnail_textures.clear();
+                        self.pending_thumbnails.clear();
+                    }
+                    self.invalidate_live_overlay();
+                    self.request_active_page_render();
+                    if refresh_thumbnails {
+                        self.request_all_thumbnails();
+                    }
+                }
+                Err(err) => {
+                    tracing::warn!(
+                        error = %err,
+                        "Impossibile riavviare il worker di rendering dopo la modifica"
+                    );
+                }
+            },
+            Err(err) => {
+                tracing::warn!(
+                    error = %err,
+                    "Impossibile riesportare il documento in memoria per sincronizzare la preview"
+                );
+            }
+        }
+    }
+
     fn execute_command(
         &mut self,
         cmd: Box<dyn EditCommand>,
@@ -575,12 +640,11 @@ impl EditPdfApp {
 
         match doc.execute_command(cmd) {
             Ok(()) => {
+                self.dirty_since_autosave = true;
+                self.save_succeeded_cleanly = false;
                 self.sync_page_and_selection_bounds();
-                if refresh_pages {
-                    self.refresh_all_render_caches();
-                } else {
-                    self.invalidate_live_overlay();
-                }
+                self.invalidate_live_overlay();
+                self.resync_render_worker_from_document(refresh_pages);
                 if let Some(msg) = success_msg {
                     self.status_message = String::from(msg);
                 }
@@ -601,12 +665,15 @@ impl EditPdfApp {
 
         match doc.undo() {
             Ok(()) => {
+                self.dirty_since_autosave = true;
+                self.save_succeeded_cleanly = false;
                 self.drag_state = None;
                 self.table_divider_drag = None;
                 self.bezier_drag_state = None;
                 self.editing_text = None;
                 self.sync_page_and_selection_bounds();
-                self.refresh_all_render_caches();
+                self.invalidate_live_overlay();
+                self.resync_render_worker_from_document(true);
                 if self.search_open && !self.search_query.is_empty() {
                     self.run_search();
                 }
@@ -625,12 +692,15 @@ impl EditPdfApp {
 
         match doc.redo() {
             Ok(()) => {
+                self.dirty_since_autosave = true;
+                self.save_succeeded_cleanly = false;
                 self.drag_state = None;
                 self.table_divider_drag = None;
                 self.bezier_drag_state = None;
                 self.editing_text = None;
                 self.sync_page_and_selection_bounds();
-                self.refresh_all_render_caches();
+                self.invalidate_live_overlay();
+                self.resync_render_worker_from_document(true);
                 if self.search_open && !self.search_query.is_empty() {
                     self.run_search();
                 }
@@ -642,7 +712,7 @@ impl EditPdfApp {
         }
     }
 
-    fn save_pdf_dialog(&mut self, force_save_as: bool, ctx: &egui::Context) {
+    fn save_pdf_dialog(&mut self, force_save_as: bool, ctx: &egui::Context, frame: &eframe::Frame) {
         if self.document.is_none() {
             return;
         }
@@ -650,6 +720,7 @@ impl EditPdfApp {
         let target_path = if !force_save_as && let Some(existing) = self.selected_file.clone() {
             existing
         } else if let Some(path) = rfd::FileDialog::new()
+            .set_parent(frame)
             .add_filter("PDF", &["pdf"])
             .save_file()
         {
@@ -676,6 +747,9 @@ impl EditPdfApp {
                 let file_name = display_file_name(&path);
                 self.pending_save_path = None;
                 self.selected_file = Some(path.clone());
+                self.dirty_since_autosave = false;
+                self.save_succeeded_cleanly = true;
+                self.autosave.clear_recovery();
                 self.status_message = format!("Salvato: {file_name}");
                 self.reload_renderer_from_disk(&path, ctx);
             }
@@ -748,12 +822,13 @@ impl EditPdfApp {
         }
     }
 
-    fn merge_pdf_dialog(&mut self) {
+    fn merge_pdf_dialog(&mut self, frame: &eframe::Frame) {
         if self.document.is_none() {
             return;
         }
 
         let Some(path) = rfd::FileDialog::new()
+            .set_parent(frame)
             .add_filter("PDF", &["pdf"])
             .pick_file()
         else {
@@ -1059,8 +1134,10 @@ impl EditPdfApp {
 
     fn load_image_resource_from_dialog(
         &mut self,
+        frame: &eframe::Frame,
     ) -> Option<(editpdf_model::ImageResourceId, bool)> {
         let path = rfd::FileDialog::new()
+            .set_parent(frame)
             .add_filter("Immagini", &["jpg", "jpeg", "png"])
             .pick_file()?;
 
@@ -1108,13 +1185,13 @@ impl EditPdfApp {
         Some((image_id, is_png))
     }
 
-    fn insert_image_dialog(&mut self) {
+    fn insert_image_dialog(&mut self, frame: &eframe::Frame) {
         let Some(page_index) = self.active_page_index() else {
             return;
         };
         self.ensure_scene_graph_extracted(page_index);
 
-        let Some((image_id, is_png)) = self.load_image_resource_from_dialog() else {
+        let Some((image_id, is_png)) = self.load_image_resource_from_dialog(frame) else {
             return;
         };
 
@@ -1151,7 +1228,7 @@ impl EditPdfApp {
         }
     }
 
-    fn replace_selected_image_dialog(&mut self) {
+    fn replace_selected_image_dialog(&mut self, frame: &eframe::Frame) {
         let Some(page_index) = self.active_page_index() else {
             return;
         };
@@ -1168,7 +1245,7 @@ impl EditPdfApp {
             return;
         };
 
-        let Some((new_image_id, is_png)) = self.load_image_resource_from_dialog() else {
+        let Some((new_image_id, is_png)) = self.load_image_resource_from_dialog(frame) else {
             return;
         };
 
@@ -1951,6 +2028,91 @@ impl EditPdfApp {
             .map(|(_, tex)| tex)
     }
 
+    fn render_recovery_modal(&mut self, ctx: &egui::Context) {
+        let Some(info) = self.pending_recovery.clone() else {
+            return;
+        };
+
+        let mut restore = false;
+        let mut discard = false;
+
+        egui::Window::new("Ripristino sessione")
+            .collapsible(false)
+            .resizable(false)
+            .anchor(egui::Align2::CENTER_CENTER, egui::vec2(0.0, 0.0))
+            .show(ctx, |ui| {
+                ui.set_min_width(360.0);
+                ui.colored_label(
+                    egui::Color32::from_rgb(217, 119, 6),
+                    "È stata trovata una sessione non salvata da un'esecuzione precedente.",
+                );
+                ui.add_space(6.0);
+                if let Some(orig) = &info.original_path {
+                    ui.label(format!("Documento originale: {}", display_file_name(orig)));
+                } else {
+                    ui.label("Documento originale: (senza nome)");
+                }
+                if info.saved_epoch_secs > 0 {
+                    let now_secs = std::time::SystemTime::now()
+                        .duration_since(std::time::UNIX_EPOCH)
+                        .map(|d| d.as_secs())
+                        .unwrap_or(0);
+                    let age = now_secs.saturating_sub(info.saved_epoch_secs);
+                    let age_label = if age < 60 {
+                        format!("Salvato {age}s fa")
+                    } else if age < 3600 {
+                        format!("Salvato {} min fa", age / 60)
+                    } else {
+                        format!("Salvato {} ore fa", age / 3600)
+                    };
+                    ui.weak(age_label);
+                }
+                ui.label("Vuoi ripristinare lo snapshot automatico oppure eliminarlo?");
+                ui.add_space(12.0);
+                ui.horizontal(|ui| {
+                    if ui.button("Ripristina documento").clicked() {
+                        restore = true;
+                    }
+                    if ui.button("Ignora ed elimina").clicked() {
+                        discard = true;
+                    }
+                });
+            });
+
+        if discard {
+            self.autosave.clear_recovery();
+            self.pending_recovery = None;
+            self.status_message = String::from("Snapshot di ripristino eliminato");
+        } else if restore {
+            match std::fs::read(&info.recovery_pdf_path) {
+                Ok(bytes) => {
+                    let target_path = info
+                        .original_path
+                        .clone()
+                        .unwrap_or_else(|| info.recovery_pdf_path.clone());
+                    self.try_load_pdf(target_path, bytes, None, ctx);
+                    if let Some(orig) = info.original_path {
+                        self.selected_file = Some(orig);
+                    }
+                    self.autosave.clear_recovery();
+                    self.pending_recovery = None;
+                    self.dirty_since_autosave = false;
+                    self.last_autosave = Instant::now();
+                }
+                Err(err) => {
+                    tracing::error!(
+                        path = %info.recovery_pdf_path.display(),
+                        error = %err,
+                        "Errore lettura snapshot di ripristino"
+                    );
+                    self.status_message = format!("Errore ripristino documento: {err}");
+                    self.autosave.clear_recovery();
+                    self.pending_recovery = None;
+                }
+            }
+        }
+    }
+
     fn render_password_modal(&mut self, ctx: &egui::Context) {
         if self.pending_password_pdf.is_none() {
             return;
@@ -2005,7 +2167,7 @@ impl EditPdfApp {
         }
     }
 
-    fn render_signature_warning_modal(&mut self, ctx: &egui::Context) {
+    fn render_signature_warning_modal(&mut self, ctx: &egui::Context, frame: &eframe::Frame) {
         if self.pending_save_path.is_none() {
             return;
         }
@@ -2051,6 +2213,7 @@ impl EditPdfApp {
         } else if save_as {
             self.pending_save_path = None;
             if let Some(new_path) = rfd::FileDialog::new()
+                .set_parent(frame)
                 .add_filter("PDF", &["pdf"])
                 .save_file()
             {
@@ -2059,7 +2222,7 @@ impl EditPdfApp {
         }
     }
 
-    fn render_top_ribbon(&mut self, ui: &mut egui::Ui) {
+    fn render_top_ribbon(&mut self, ui: &mut egui::Ui, frame: &eframe::Frame) {
         let ctx = ui.ctx().clone();
         let can_undo = self.document.as_ref().is_some_and(Document::can_undo);
         let can_redo = self.document.as_ref().is_some_and(Document::can_redo);
@@ -2524,7 +2687,7 @@ impl EditPdfApp {
                         {
                             if ui
                                 .add(
-                                    egui::Button::new("Modifica Nodi Bézier")
+                                    egui::Button::new("Nodi Bézier")
                                         .selected(self.bezier_edit_mode),
                                 )
                                 .clicked()
@@ -2555,7 +2718,7 @@ impl EditPdfApp {
                             if ui
                                 .add_enabled(
                                     self.bezier_edit_mode && *has_pt,
-                                    egui::Button::new("Morbido / Angolo"),
+                                    egui::Button::new("Morbido"),
                                 )
                                 .clicked()
                             {
@@ -2745,16 +2908,16 @@ impl EditPdfApp {
             self.perform_redo();
         }
         if do_open {
-            self.open_pdf_dialog(&ctx);
+            self.open_pdf_dialog(&ctx, frame);
         }
         if do_save {
-            self.save_pdf_dialog(false, &ctx);
+            self.save_pdf_dialog(false, &ctx, frame);
         }
         if do_save_as {
-            self.save_pdf_dialog(true, &ctx);
+            self.save_pdf_dialog(true, &ctx, frame);
         }
         if do_merge {
-            self.merge_pdf_dialog();
+            self.merge_pdf_dialog(frame);
         }
         if do_insert_blank_page {
             self.insert_blank_page();
@@ -2772,7 +2935,7 @@ impl EditPdfApp {
             self.insert_bezier_node();
         }
         if do_insert_image {
-            self.insert_image_dialog();
+            self.insert_image_dialog(frame);
         }
         if let Some(delta) = zoom_delta {
             self.adjust_zoom(delta);
@@ -2791,7 +2954,7 @@ impl EditPdfApp {
             );
         }
         if let Some(act) = pending_ribbon_action {
-            self.apply_inspector_action(act);
+            self.apply_inspector_action(act, frame);
         }
         if do_run_search {
             self.run_search();
@@ -2967,7 +3130,7 @@ impl EditPdfApp {
                                         if ui
                                             .add_enabled(
                                                 page_count > 1,
-                                                egui::Button::new("🗑").small(),
+                                                egui::Button::new("✕").small(),
                                             )
                                             .on_hover_text("Elimina pagina")
                                             .clicked()
@@ -3038,7 +3201,7 @@ impl EditPdfApp {
         }
     }
 
-    fn render_right_inspector(&mut self, ui: &mut egui::Ui) {
+    fn render_right_inspector(&mut self, ui: &mut egui::Ui, frame: &eframe::Frame) {
         let mut action: Option<InspectorAction> = None;
 
         egui::Panel::right("right_inspector_panel")
@@ -3527,11 +3690,11 @@ impl EditPdfApp {
             });
 
         if let Some(act) = action {
-            self.apply_inspector_action(act);
+            self.apply_inspector_action(act, frame);
         }
     }
 
-    fn apply_inspector_action(&mut self, act: InspectorAction) {
+    fn apply_inspector_action(&mut self, act: InspectorAction, frame: &eframe::Frame) {
         match act {
             InspectorAction::SelectNode(node_id) => {
                 self.set_selected_node(Some(node_id));
@@ -3561,7 +3724,7 @@ impl EditPdfApp {
                 self.delete_selected_node();
             }
             InspectorAction::ReplaceSelectedImage => {
-                self.replace_selected_image_dialog();
+                self.replace_selected_image_dialog(frame);
             }
             InspectorAction::CropSelectedImage(clip_path) => {
                 if let (Some(page_index), Some(node_id)) =
@@ -3696,7 +3859,7 @@ impl EditPdfApp {
         }
     }
 
-    fn render_central_canvas(&mut self, ui: &mut egui::Ui) {
+    fn render_central_canvas(&mut self, ui: &mut egui::Ui, frame: &eframe::Frame) {
         let ctx = ui.ctx().clone();
         let mut pending_extract_page: Option<usize> = None;
         let mut new_selected_node: Option<Option<NodeId>> = None;
@@ -3727,7 +3890,7 @@ impl EditPdfApp {
                             );
                             ui.add_space(12.0);
                             if ui.button("Apri PDF...").clicked() {
-                                self.open_pdf_dialog(&ctx);
+                                self.open_pdf_dialog(&ctx, frame);
                             }
                         });
                         ui.add_space(12.0);
@@ -3738,17 +3901,26 @@ impl EditPdfApp {
 
             // Handle Ctrl + Scroll zoom when hovering over the central canvas.
             if ui.rect_contains_pointer(ui.max_rect()) {
-                let scroll_delta = ctx.input(|i| {
-                    if (i.modifiers.ctrl || i.modifiers.command)
-                        && i.smooth_scroll_delta.y.abs() > 0.0
-                    {
-                        Some(i.smooth_scroll_delta.y)
+                let zoom_action = ctx.input_mut(|i| {
+                    let ctrl = i.modifiers.ctrl || i.modifiers.command;
+                    let zoom_factor = i.zoom_delta();
+                    if (zoom_factor - 1.0).abs() > f32::EPSILON {
+                        i.smooth_scroll_delta = egui::Vec2::ZERO;
+                        Some((true, zoom_factor))
+                    } else if ctrl && i.smooth_scroll_delta.y.abs() > 0.0 {
+                        let dy = i.smooth_scroll_delta.y;
+                        i.smooth_scroll_delta = egui::Vec2::ZERO;
+                        Some((false, dy * 0.25))
                     } else {
                         None
                     }
                 });
-                if let Some(dy) = scroll_delta {
-                    self.adjust_zoom(dy * 0.25);
+                if let Some((is_factor, val)) = zoom_action {
+                    if is_factor {
+                        self.set_zoom(self.zoom_percent * val);
+                    } else {
+                        self.adjust_zoom(val);
+                    }
                 }
             }
 
@@ -3760,512 +3932,589 @@ impl EditPdfApp {
             };
 
             self.request_active_page_render();
-            if self.inspector_mode {
-                self.ensure_scene_graph_extracted(page_index);
-            }
-            self.update_live_overlay_if_needed(&ctx);
+            self.ensure_scene_graph_extracted(page_index);
 
             let target_bucket = quantized_zoom_bucket(self.zoom_percent);
             let scale = self.zoom_percent / 100.0;
 
+            let Some((page_id, media_box, page_rotation)) = self
+                .document
+                .as_ref()
+                .and_then(|d| d.pages.get(page_index))
+                .map(|p| (p.id, p.media_box, p.rotation))
+            else {
+                return;
+            };
+            let active_tile_key = TileKey {
+                page_id,
+                zoom_bucket: target_bucket,
+                tile_x: 0,
+                tile_y: 0,
+            };
+            let show_live_overlay = self.drag_state.is_some()
+                || self.bezier_drag_state.is_some()
+                || self.table_divider_drag.is_some()
+                || self.pending_pages.contains(&active_tile_key);
+            if show_live_overlay {
+                self.update_live_overlay_if_needed(&ctx);
+            }
+
             let Some(page) = self.document.as_ref().and_then(|d| d.pages.get(page_index)) else {
                 return;
             };
-            let page_id = page.id;
-            let media_box = page.media_box;
             let page_is_pristine = page.state == PageState::Pristine;
-            let page_w = media_box.width().max(1.0) as f32;
-            let page_h = media_box.height().max(1.0) as f32;
+            let (raw_w, raw_h) = (
+                media_box.width().max(1.0) as f32,
+                media_box.height().max(1.0) as f32,
+            );
+            let (page_w, page_h) = match page_rotation {
+                editpdf_model::Rotation::Deg90 | editpdf_model::Rotation::Deg270 => (raw_h, raw_w),
+                _ => (raw_w, raw_h),
+            };
             let display_size = egui::vec2(page_w * scale, page_h * scale);
 
             let texture_id = self
                 .find_best_page_texture(page_id, target_bucket)
                 .map(egui::TextureHandle::id);
-            let live_overlay_tex_id = self
-                .live_overlay_texture
-                .as_ref()
-                .map(egui::TextureHandle::id);
+            let live_overlay_tex_id = show_live_overlay
+                .then(|| {
+                    self.live_overlay_texture
+                        .as_ref()
+                        .map(egui::TextureHandle::id)
+                })
+                .flatten();
 
-            egui::ScrollArea::both().show(ui, |ui| {
-                ui.vertical_centered(|ui| {
-                    ui.add_space(16.0);
-                    let (page_rect, response) =
-                        ui.allocate_exact_size(display_size, egui::Sense::click_and_drag());
+            let viewport_size = ui.available_size();
+            let pad_x = ((viewport_size.x - display_size.x) * 0.5).max(24.0);
+            let pad_y = ((viewport_size.y - display_size.y) * 0.5).max(24.0);
 
-                    let painter = ui.painter();
+            egui::ScrollArea::both()
+                .auto_shrink([false, false])
+                .show(ui, |ui| {
+                    ui.spacing_mut().item_spacing = egui::Vec2::ZERO;
+                    ui.set_min_size(egui::vec2(
+                        display_size.x + 2.0 * pad_x,
+                        display_size.y + 2.0 * pad_y,
+                    ));
+                    ui.add_space(pad_y);
+                    ui.horizontal(|ui| {
+                        ui.add_space(pad_x);
+                        let (page_rect, response) =
+                            ui.allocate_exact_size(display_size, egui::Sense::click_and_drag());
 
-                    // Subtle drop shadow behind the page.
-                    let shadow_rect = page_rect.translate(egui::vec2(3.0, 3.0));
-                    painter.rect_filled(
-                        shadow_rect,
-                        0.0,
-                        egui::Color32::from_rgba_unmultiplied(0, 0, 0, 40),
-                    );
+                        let painter = ui.painter();
 
-                    // Layer 1: White page background + hayro raster tile.
-                    painter.rect_filled(page_rect, 0.0, egui::Color32::WHITE);
-                    if let Some(tex_id) = texture_id {
-                        painter.image(
-                            tex_id,
-                            page_rect,
-                            egui::Rect::from_min_max(egui::pos2(0.0, 0.0), egui::pos2(1.0, 1.0)),
-                            egui::Color32::WHITE,
+                        // Subtle drop shadow behind the page.
+                        let shadow_rect = page_rect.translate(egui::vec2(3.0, 3.0));
+                        painter.rect_filled(
+                            shadow_rect,
+                            0.0,
+                            egui::Color32::from_rgba_unmultiplied(0, 0, 0, 40),
                         );
-                    } else {
-                        painter.text(
-                            page_rect.center(),
-                            egui::Align2::CENTER_CENTER,
-                            "Rendering pagina...",
-                            egui::FontId::proportional(15.0),
-                            egui::Color32::from_gray(120),
-                        );
-                    }
 
-                    // Layer 2: Live overlay for dirty and active selected nodes.
-                    if let Some(overlay_id) = live_overlay_tex_id {
-                        painter.image(
-                            overlay_id,
-                            page_rect,
-                            egui::Rect::from_min_max(egui::pos2(0.0, 0.0), egui::pos2(1.0, 1.0)),
-                            egui::Color32::WHITE,
-                        );
-                    }
-
-                    painter.rect_stroke(
-                        page_rect,
-                        0.0,
-                        egui::Stroke::new(1.0, egui::Color32::from_gray(160)),
-                        egui::StrokeKind::Outside,
-                    );
-
-                    if self.inspector_mode {
-                        for node in &page.nodes {
-                            let Some(bounds) = node.bounds() else {
-                                continue;
-                            };
-                            let screen_rect = page_rect_to_screen(bounds, media_box, page_rect);
-                            let base_color = node_overlay_color(node);
-                            let is_selected = self.selected_node == Some(node.id());
-                            let fill_alpha = if is_selected { 52 } else { 26 };
-                            let stroke_width: f32 = if is_selected { 2.6 } else { 1.2 };
-                            let stroke_color = if is_selected {
-                                brighten_color(base_color)
-                            } else {
-                                base_color
-                            };
-
-                            painter.rect_filled(
-                                screen_rect,
-                                0.0,
-                                egui::Color32::from_rgba_unmultiplied(
-                                    base_color.r(),
-                                    base_color.g(),
-                                    base_color.b(),
-                                    fill_alpha,
+                        // Layer 1: White page background + hayro raster tile.
+                        painter.rect_filled(page_rect, 0.0, egui::Color32::WHITE);
+                        if let Some(tex_id) = texture_id {
+                            painter.image(
+                                tex_id,
+                                page_rect,
+                                egui::Rect::from_min_max(
+                                    egui::pos2(0.0, 0.0),
+                                    egui::pos2(1.0, 1.0),
                                 ),
+                                egui::Color32::WHITE,
                             );
-                            if node.is_dirty() {
-                                draw_dashed_rect(
-                                    painter,
-                                    screen_rect,
-                                    egui::Stroke::new(
-                                        stroke_width.max(1.8),
-                                        egui::Color32::from_rgb(217, 119, 6),
-                                    ),
-                                    6.0,
-                                    4.0,
-                                );
-                            } else {
-                                painter.rect_stroke(
+                        } else {
+                            painter.text(
+                                page_rect.center(),
+                                egui::Align2::CENTER_CENTER,
+                                "Rendering pagina...",
+                                egui::FontId::proportional(15.0),
+                                egui::Color32::from_gray(120),
+                            );
+                        }
+
+                        // Layer 2: Live overlay for dirty and active selected nodes.
+                        if let Some(overlay_id) = live_overlay_tex_id {
+                            painter.image(
+                                overlay_id,
+                                page_rect,
+                                egui::Rect::from_min_max(
+                                    egui::pos2(0.0, 0.0),
+                                    egui::pos2(1.0, 1.0),
+                                ),
+                                egui::Color32::WHITE,
+                            );
+                        }
+
+                        painter.rect_stroke(
+                            page_rect,
+                            0.0,
+                            egui::Stroke::new(1.0, egui::Color32::from_gray(160)),
+                            egui::StrokeKind::Outside,
+                        );
+
+                        if self.inspector_mode {
+                            for node in &page.nodes {
+                                let Some(bounds) = node.bounds() else {
+                                    continue;
+                                };
+                                let screen_rect = page_rect_to_screen(bounds, media_box, page_rect);
+                                let base_color = node_overlay_color(node);
+                                let is_selected = self.selected_node == Some(node.id());
+                                let fill_alpha = if is_selected { 52 } else { 26 };
+                                let stroke_width: f32 = if is_selected { 2.6 } else { 1.2 };
+                                let stroke_color = if is_selected {
+                                    brighten_color(base_color)
+                                } else {
+                                    base_color
+                                };
+
+                                painter.rect_filled(
                                     screen_rect,
                                     0.0,
-                                    egui::Stroke::new(stroke_width, stroke_color),
-                                    egui::StrokeKind::Inside,
+                                    egui::Color32::from_rgba_unmultiplied(
+                                        base_color.r(),
+                                        base_color.g(),
+                                        base_color.b(),
+                                        fill_alpha,
+                                    ),
+                                );
+                                if node.is_dirty() {
+                                    draw_dashed_rect(
+                                        painter,
+                                        screen_rect,
+                                        egui::Stroke::new(
+                                            stroke_width.max(1.8),
+                                            egui::Color32::from_rgb(217, 119, 6),
+                                        ),
+                                        6.0,
+                                        4.0,
+                                    );
+                                } else {
+                                    painter.rect_stroke(
+                                        screen_rect,
+                                        0.0,
+                                        egui::Stroke::new(stroke_width, stroke_color),
+                                        egui::StrokeKind::Inside,
+                                    );
+                                }
+                            }
+
+                            if !page.removed_origins.is_empty() {
+                                draw_dashed_rect(
+                                    painter,
+                                    page_rect.shrink(2.0),
+                                    egui::Stroke::new(1.2, egui::Color32::from_rgb(217, 119, 6)),
+                                    8.0,
+                                    5.0,
                                 );
                             }
-                        }
-
-                        if !page.removed_origins.is_empty() {
-                            draw_dashed_rect(
-                                painter,
-                                page_rect.shrink(2.0),
-                                egui::Stroke::new(1.2, egui::Color32::from_rgb(217, 119, 6)),
-                                8.0,
-                                5.0,
-                            );
-                        }
-                    } else if let Some(selected_id) = self.selected_node
-                        && let Some(bounds) = page.node(selected_id).and_then(SceneNode::bounds)
-                    {
-                        let screen_rect = page_rect_to_screen(bounds, media_box, page_rect);
-                        painter.rect_stroke(
-                            screen_rect,
-                            0.0,
-                            egui::Stroke::new(1.8, egui::Color32::from_rgb(37, 99, 235)),
-                            egui::StrokeKind::Inside,
-                        );
-                    }
-
-                    // Selected TableNode interactive grid dividers & cell highlight.
-                    if let Some(selected_id) = self.selected_node
-                        && let Some(SceneNode::Table(tbl)) = page.node(selected_id)
-                    {
-                        let col_xs = table_col_x_offsets(tbl);
-                        let row_ys = table_row_y_offsets(tbl);
-                        let table_screen_rect =
-                            page_rect_to_screen(tbl.bounds, media_box, page_rect);
-
-                        if let Some((r, c)) = self.selected_table_cell
-                            && r < tbl.row_count()
-                            && c < tbl.col_count()
+                        } else if let Some(selected_id) = self.selected_node
+                            && let Some(bounds) = page.node(selected_id).and_then(SceneNode::bounds)
                         {
-                            let cell_rect =
-                                Rect::new(col_xs[c], row_ys[r], col_xs[c + 1], row_ys[r + 1]);
-                            let cell_screen = page_rect_to_screen(cell_rect, media_box, page_rect);
-                            painter.rect_filled(
-                                cell_screen,
-                                0.0,
-                                egui::Color32::from_rgba_unmultiplied(147, 51, 234, 38),
-                            );
+                            let screen_rect = page_rect_to_screen(bounds, media_box, page_rect);
                             painter.rect_stroke(
-                                cell_screen,
+                                screen_rect,
                                 0.0,
-                                egui::Stroke::new(2.0, egui::Color32::from_rgb(147, 51, 234)),
+                                egui::Stroke::new(1.8, egui::Color32::from_rgb(37, 99, 235)),
                                 egui::StrokeKind::Inside,
                             );
                         }
 
-                        // Subtle divider lines and resize handles.
-                        let div_color = egui::Color32::from_rgba_unmultiplied(147, 51, 234, 150);
-                        for &x_pt in col_xs.iter().skip(1) {
-                            let sx = page_point_to_screen(
-                                Point::new(x_pt, tbl.bounds.y0),
-                                media_box,
-                                page_rect,
-                            )
-                            .x;
-                            painter.line_segment(
-                                [
-                                    egui::pos2(sx, table_screen_rect.top()),
-                                    egui::pos2(sx, table_screen_rect.bottom()),
-                                ],
-                                egui::Stroke::new(1.2, div_color),
-                            );
-                            let handle_center = egui::pos2(sx, table_screen_rect.center().y);
-                            painter.rect_filled(
-                                egui::Rect::from_center_size(handle_center, egui::vec2(5.0, 14.0)),
-                                1.5,
-                                egui::Color32::from_rgb(147, 51, 234),
-                            );
-                        }
-                        for &y_pt in row_ys.iter().skip(1) {
-                            let sy = page_point_to_screen(
-                                Point::new(tbl.bounds.x0, y_pt),
-                                media_box,
-                                page_rect,
-                            )
-                            .y;
-                            painter.line_segment(
-                                [
-                                    egui::pos2(table_screen_rect.left(), sy),
-                                    egui::pos2(table_screen_rect.right(), sy),
-                                ],
-                                egui::Stroke::new(1.2, div_color),
-                            );
-                            let handle_center = egui::pos2(table_screen_rect.center().x, sy);
-                            painter.rect_filled(
-                                egui::Rect::from_center_size(handle_center, egui::vec2(14.0, 5.0)),
-                                1.5,
-                                egui::Color32::from_rgb(147, 51, 234),
-                            );
-                        }
-                    }
-
-                    // Selected VectorPathNode Bézier control handles & tangent lines.
-                    if self.bezier_edit_mode
-                        && let Some(selected_id) = self.selected_node
-                        && let Some(SceneNode::VectorPath(vp)) = page.node(selected_id)
-                    {
-                        let active_drag = self.bezier_drag_state.filter(|d| d.node_id == vp.id);
-                        let line_stroke =
-                            egui::Stroke::new(1.1, egui::Color32::from_rgb(100, 116, 139));
-                        let anchor_color = egui::Color32::from_rgb(234, 88, 12);
-                        let selected_anchor_color = egui::Color32::from_rgb(37, 99, 235);
-
-                        for (sp_idx, sp) in vp.subpaths.iter().enumerate() {
-                            for (pt_idx, pt) in sp.points.iter().enumerate() {
-                                let effective = active_drag
-                                    .filter(|d| {
-                                        d.subpath_index == sp_idx && d.point_index == pt_idx
-                                    })
-                                    .map_or(*pt, |drag| {
-                                        let delta = compute_local_delta(
-                                            drag.start_pointer,
-                                            drag.current_pointer,
-                                            media_box,
-                                            page_rect,
-                                            drag.node_transform,
-                                        );
-                                        compute_dragged_bezier_point(
-                                            drag.origin_point,
-                                            drag.kind,
-                                            delta,
-                                        )
-                                    });
-
-                                let anchor_screen = page_point_to_screen(
-                                    vp.transform * effective.pos,
-                                    media_box,
-                                    page_rect,
+                        // Hover outline & cursor icon affordance over editable nodes.
+                        if self.editing_text.is_none()
+                            && !self.inspector_mode
+                            && let Some(hover_pos) = response.hover_pos()
+                            && let Some(hovered_node) = page.nodes.iter().rev().find(|node| {
+                                node.bounds().is_some_and(|b| {
+                                    page_rect_to_screen(b, media_box, page_rect).contains(hover_pos)
+                                })
+                            })
+                        {
+                            if let Some(bounds) = hovered_node.bounds()
+                                && self.selected_node != Some(hovered_node.id())
+                            {
+                                let hover_rect = page_rect_to_screen(bounds, media_box, page_rect);
+                                painter.rect_stroke(
+                                    hover_rect,
+                                    0.0,
+                                    egui::Stroke::new(
+                                        1.2,
+                                        egui::Color32::from_rgba_unmultiplied(37, 99, 235, 110),
+                                    ),
+                                    egui::StrokeKind::Inside,
                                 );
-
-                                for h_local in [effective.handle_in, effective.handle_out]
-                                    .into_iter()
-                                    .flatten()
-                                {
-                                    let h_screen = page_point_to_screen(
-                                        vp.transform * h_local,
-                                        media_box,
-                                        page_rect,
-                                    );
-                                    painter.line_segment([anchor_screen, h_screen], line_stroke);
-                                    painter.circle_filled(h_screen, 3.8, egui::Color32::WHITE);
-                                    painter.circle_stroke(
-                                        h_screen,
-                                        3.8,
-                                        egui::Stroke::new(1.4, anchor_color),
-                                    );
-                                }
-
-                                let is_pt_selected =
-                                    self.selected_bezier_point == Some((sp_idx, pt_idx));
-                                let fill = if is_pt_selected {
-                                    selected_anchor_color
-                                } else {
-                                    anchor_color
-                                };
-                                if effective.smooth {
-                                    painter.circle_filled(anchor_screen, 5.2, fill);
-                                    painter.circle_stroke(
-                                        anchor_screen,
-                                        5.2,
-                                        egui::Stroke::new(1.2, egui::Color32::WHITE),
-                                    );
-                                } else {
-                                    let r = egui::Rect::from_center_size(
-                                        anchor_screen,
-                                        egui::vec2(9.0, 9.0),
-                                    );
-                                    painter.rect_filled(r, 0.0, fill);
-                                    painter.rect_stroke(
-                                        r,
-                                        0.0,
-                                        egui::Stroke::new(1.2, egui::Color32::WHITE),
-                                        egui::StrokeKind::Outside,
-                                    );
-                                }
                             }
+                            let cursor = match hovered_node {
+                                SceneNode::TextBlock(_) => egui::CursorIcon::Text,
+                                _ => egui::CursorIcon::PointingHand,
+                            };
+                            ctx.set_cursor_icon(cursor);
                         }
-                    }
 
-                    // Highlight active search match node on the current page.
-                    if self.search_open
-                        && let Some(active_match) =
-                            self.search_matches.get(self.search_active_index)
-                        && active_match.page_id == page_id
-                        && let Some(bounds) =
-                            page.node(active_match.node_id).and_then(SceneNode::bounds)
-                    {
-                        let match_rect = page_rect_to_screen(bounds, media_box, page_rect);
-                        painter.rect_filled(
-                            match_rect,
-                            2.0,
-                            egui::Color32::from_rgba_unmultiplied(250, 204, 21, 55),
-                        );
-                        painter.rect_stroke(
-                            match_rect,
-                            2.0,
-                            egui::Stroke::new(2.2, egui::Color32::from_rgb(202, 138, 4)),
-                            egui::StrokeKind::Outside,
-                        );
-                    }
-
-                    // Compute overlay bounds if an in-place text edit session is active on this page.
-                    if let Some(session) = self.editing_text.as_ref()
-                        && session.page_id == page_id
-                    {
-                        if let Some((row, col)) = session.table_cell
-                            && let Some(SceneNode::Table(tbl)) = page.node(session.node_id)
-                            && row < tbl.row_count()
-                            && col < tbl.col_count()
+                        // Selected TableNode interactive grid dividers & cell highlight.
+                        if let Some(selected_id) = self.selected_node
+                            && let Some(SceneNode::Table(tbl)) = page.node(selected_id)
                         {
                             let col_xs = table_col_x_offsets(tbl);
                             let row_ys = table_row_y_offsets(tbl);
-                            let cell_rect = Rect::new(
-                                col_xs[col],
-                                row_ys[row],
-                                col_xs[col + 1],
-                                row_ys[row + 1],
-                            );
-                            let screen_rect = page_rect_to_screen(cell_rect, media_box, page_rect);
-                            let font_size = tbl
-                                .cells
-                                .get(row)
-                                .and_then(|r| r.get(col))
-                                .and_then(|c| c.content.paragraphs.first())
-                                .and_then(|p| p.runs.first())
-                                .map_or(11.0_f32, |r| r.style.font_size);
-                            pending_editor_area = Some((screen_rect, font_size));
-                        } else if let Some(node @ SceneNode::TextBlock(tb)) =
-                            page.node(session.node_id)
-                            && let Some(bounds) = node.bounds()
-                        {
-                            let screen_rect = page_rect_to_screen(bounds, media_box, page_rect);
-                            let font_size = tb
-                                .paragraphs
-                                .first()
-                                .and_then(|p| p.runs.first())
-                                .map_or(12.0_f32, |r| r.style.font_size);
-                            pending_editor_area = Some((screen_rect, font_size));
-                        }
-                    }
+                            let table_screen_rect =
+                                page_rect_to_screen(tbl.bounds, media_box, page_rect);
 
-                    // Double-click to edit text, table cell, or toggle Bézier edit mode.
-                    if response.double_clicked()
-                        && let Some(pointer_pos) = response.interact_pointer_pos()
-                    {
-                        if page_is_pristine {
-                            pending_extract_page = Some(page_index);
-                        }
-                        let hit_node = page.nodes.iter().rev().find(|node| {
-                            node.bounds().is_some_and(|b| {
-                                page_rect_to_screen(b, media_box, page_rect).contains(pointer_pos)
-                            })
-                        });
-                        match hit_node {
-                            Some(SceneNode::TextBlock(tb)) => {
-                                pending_start_edit = Some((page_id, tb.id));
+                            if let Some((r, c)) = self.selected_table_cell
+                                && r < tbl.row_count()
+                                && c < tbl.col_count()
+                            {
+                                let cell_rect =
+                                    Rect::new(col_xs[c], row_ys[r], col_xs[c + 1], row_ys[r + 1]);
+                                let cell_screen =
+                                    page_rect_to_screen(cell_rect, media_box, page_rect);
+                                painter.rect_filled(
+                                    cell_screen,
+                                    0.0,
+                                    egui::Color32::from_rgba_unmultiplied(147, 51, 234, 38),
+                                );
+                                painter.rect_stroke(
+                                    cell_screen,
+                                    0.0,
+                                    egui::Stroke::new(2.0, egui::Color32::from_rgb(147, 51, 234)),
+                                    egui::StrokeKind::Inside,
+                                );
                             }
-                            Some(SceneNode::Table(tbl)) => {
-                                if let Some((r, c)) =
-                                    hit_test_table_cell(tbl, pointer_pos, media_box, page_rect)
-                                {
-                                    pending_start_table_edit = Some((page_id, tbl.id, r, c));
-                                }
-                            }
-                            Some(SceneNode::VectorPath(vp)) => {
-                                new_selected_node = Some(Some(vp.id));
-                                pending_toggle_bezier = true;
-                            }
-                            _ => {}
-                        }
-                    }
 
-                    // Click to select (node, table cell, or Bézier anchor point).
-                    if self.editing_text.is_none()
-                        && response.clicked()
-                        && let Some(pointer_pos) = response.interact_pointer_pos()
-                    {
-                        if page_is_pristine {
-                            pending_extract_page = Some(page_index);
+                            // Subtle divider lines and resize handles.
+                            let div_color =
+                                egui::Color32::from_rgba_unmultiplied(147, 51, 234, 150);
+                            for &x_pt in col_xs.iter().skip(1) {
+                                let sx = page_point_to_screen(
+                                    Point::new(x_pt, tbl.bounds.y0),
+                                    media_box,
+                                    page_rect,
+                                )
+                                .x;
+                                painter.line_segment(
+                                    [
+                                        egui::pos2(sx, table_screen_rect.top()),
+                                        egui::pos2(sx, table_screen_rect.bottom()),
+                                    ],
+                                    egui::Stroke::new(1.2, div_color),
+                                );
+                                let handle_center = egui::pos2(sx, table_screen_rect.center().y);
+                                painter.rect_filled(
+                                    egui::Rect::from_center_size(
+                                        handle_center,
+                                        egui::vec2(5.0, 14.0),
+                                    ),
+                                    1.5,
+                                    egui::Color32::from_rgb(147, 51, 234),
+                                );
+                            }
+                            for &y_pt in row_ys.iter().skip(1) {
+                                let sy = page_point_to_screen(
+                                    Point::new(tbl.bounds.x0, y_pt),
+                                    media_box,
+                                    page_rect,
+                                )
+                                .y;
+                                painter.line_segment(
+                                    [
+                                        egui::pos2(table_screen_rect.left(), sy),
+                                        egui::pos2(table_screen_rect.right(), sy),
+                                    ],
+                                    egui::Stroke::new(1.2, div_color),
+                                );
+                                let handle_center = egui::pos2(table_screen_rect.center().x, sy);
+                                painter.rect_filled(
+                                    egui::Rect::from_center_size(
+                                        handle_center,
+                                        egui::vec2(14.0, 5.0),
+                                    ),
+                                    1.5,
+                                    egui::Color32::from_rgb(147, 51, 234),
+                                );
+                            }
                         }
 
-                        let mut handled = false;
+                        // Selected VectorPathNode Bézier control handles & tangent lines.
                         if self.bezier_edit_mode
                             && let Some(selected_id) = self.selected_node
                             && let Some(SceneNode::VectorPath(vp)) = page.node(selected_id)
-                            && let Some((sp_idx, pt_idx, _kind)) =
-                                hit_test_bezier_handle(vp, pointer_pos, media_box, page_rect)
                         {
-                            new_selected_bezier_point = Some(Some((sp_idx, pt_idx)));
-                            handled = true;
+                            let active_drag = self.bezier_drag_state.filter(|d| d.node_id == vp.id);
+                            let line_stroke =
+                                egui::Stroke::new(1.1, egui::Color32::from_rgb(100, 116, 139));
+                            let anchor_color = egui::Color32::from_rgb(234, 88, 12);
+                            let selected_anchor_color = egui::Color32::from_rgb(37, 99, 235);
+
+                            for (sp_idx, sp) in vp.subpaths.iter().enumerate() {
+                                for (pt_idx, pt) in sp.points.iter().enumerate() {
+                                    let effective = active_drag
+                                        .filter(|d| {
+                                            d.subpath_index == sp_idx && d.point_index == pt_idx
+                                        })
+                                        .map_or(*pt, |drag| {
+                                            let delta = compute_local_delta(
+                                                drag.start_pointer,
+                                                drag.current_pointer,
+                                                media_box,
+                                                page_rect,
+                                                drag.node_transform,
+                                            );
+                                            compute_dragged_bezier_point(
+                                                drag.origin_point,
+                                                drag.kind,
+                                                delta,
+                                            )
+                                        });
+
+                                    let anchor_screen = page_point_to_screen(
+                                        vp.transform * effective.pos,
+                                        media_box,
+                                        page_rect,
+                                    );
+
+                                    for h_local in [effective.handle_in, effective.handle_out]
+                                        .into_iter()
+                                        .flatten()
+                                    {
+                                        let h_screen = page_point_to_screen(
+                                            vp.transform * h_local,
+                                            media_box,
+                                            page_rect,
+                                        );
+                                        painter
+                                            .line_segment([anchor_screen, h_screen], line_stroke);
+                                        painter.circle_filled(h_screen, 3.8, egui::Color32::WHITE);
+                                        painter.circle_stroke(
+                                            h_screen,
+                                            3.8,
+                                            egui::Stroke::new(1.4, anchor_color),
+                                        );
+                                    }
+
+                                    let is_pt_selected =
+                                        self.selected_bezier_point == Some((sp_idx, pt_idx));
+                                    let fill = if is_pt_selected {
+                                        selected_anchor_color
+                                    } else {
+                                        anchor_color
+                                    };
+                                    if effective.smooth {
+                                        painter.circle_filled(anchor_screen, 5.2, fill);
+                                        painter.circle_stroke(
+                                            anchor_screen,
+                                            5.2,
+                                            egui::Stroke::new(1.2, egui::Color32::WHITE),
+                                        );
+                                    } else {
+                                        let r = egui::Rect::from_center_size(
+                                            anchor_screen,
+                                            egui::vec2(9.0, 9.0),
+                                        );
+                                        painter.rect_filled(r, 0.0, fill);
+                                        painter.rect_stroke(
+                                            r,
+                                            0.0,
+                                            egui::Stroke::new(1.2, egui::Color32::WHITE),
+                                            egui::StrokeKind::Outside,
+                                        );
+                                    }
+                                }
+                            }
                         }
 
-                        if !handled {
-                            let hit = page.nodes.iter().rev().find(|node| {
+                        // Highlight active search match node on the current page.
+                        if self.search_open
+                            && let Some(active_match) =
+                                self.search_matches.get(self.search_active_index)
+                            && active_match.page_id == page_id
+                            && let Some(bounds) =
+                                page.node(active_match.node_id).and_then(SceneNode::bounds)
+                        {
+                            let match_rect = page_rect_to_screen(bounds, media_box, page_rect);
+                            painter.rect_filled(
+                                match_rect,
+                                2.0,
+                                egui::Color32::from_rgba_unmultiplied(250, 204, 21, 55),
+                            );
+                            painter.rect_stroke(
+                                match_rect,
+                                2.0,
+                                egui::Stroke::new(2.2, egui::Color32::from_rgb(202, 138, 4)),
+                                egui::StrokeKind::Outside,
+                            );
+                        }
+
+                        // Compute overlay bounds if an in-place text edit session is active on this page.
+                        if let Some(session) = self.editing_text.as_ref()
+                            && session.page_id == page_id
+                        {
+                            if let Some((row, col)) = session.table_cell
+                                && let Some(SceneNode::Table(tbl)) = page.node(session.node_id)
+                                && row < tbl.row_count()
+                                && col < tbl.col_count()
+                            {
+                                let col_xs = table_col_x_offsets(tbl);
+                                let row_ys = table_row_y_offsets(tbl);
+                                let cell_rect = Rect::new(
+                                    col_xs[col],
+                                    row_ys[row],
+                                    col_xs[col + 1],
+                                    row_ys[row + 1],
+                                );
+                                let screen_rect =
+                                    page_rect_to_screen(cell_rect, media_box, page_rect);
+                                let font_size = tbl
+                                    .cells
+                                    .get(row)
+                                    .and_then(|r| r.get(col))
+                                    .and_then(|c| c.content.paragraphs.first())
+                                    .and_then(|p| p.runs.first())
+                                    .map_or(11.0_f32, |r| r.style.font_size);
+                                pending_editor_area = Some((screen_rect, font_size));
+                            } else if let Some(node @ SceneNode::TextBlock(tb)) =
+                                page.node(session.node_id)
+                                && let Some(bounds) = node.bounds()
+                            {
+                                let screen_rect = page_rect_to_screen(bounds, media_box, page_rect);
+                                let font_size = tb
+                                    .paragraphs
+                                    .first()
+                                    .and_then(|p| p.runs.first())
+                                    .map_or(12.0_f32, |r| r.style.font_size);
+                                pending_editor_area = Some((screen_rect, font_size));
+                            }
+                        }
+
+                        // Double-click to edit text, table cell, or toggle Bézier edit mode.
+                        if response.double_clicked()
+                            && let Some(pointer_pos) = response.interact_pointer_pos()
+                        {
+                            if page_is_pristine {
+                                pending_extract_page = Some(page_index);
+                            }
+                            let hit_node = page.nodes.iter().rev().find(|node| {
                                 node.bounds().is_some_and(|b| {
                                     page_rect_to_screen(b, media_box, page_rect)
                                         .contains(pointer_pos)
                                 })
                             });
-                            if let Some(node) = hit {
-                                new_selected_node = Some(Some(node.id()));
-                                if let SceneNode::Table(tbl) = node {
-                                    new_selected_table_cell = Some(hit_test_table_cell(
-                                        tbl,
-                                        pointer_pos,
-                                        media_box,
-                                        page_rect,
-                                    ));
+                            match hit_node {
+                                Some(SceneNode::TextBlock(tb)) => {
+                                    pending_start_edit = Some((page_id, tb.id));
                                 }
-                            } else {
-                                new_selected_node = Some(None);
+                                Some(SceneNode::Table(tbl)) => {
+                                    if let Some((r, c)) =
+                                        hit_test_table_cell(tbl, pointer_pos, media_box, page_rect)
+                                    {
+                                        pending_start_table_edit = Some((page_id, tbl.id, r, c));
+                                    }
+                                }
+                                Some(SceneNode::VectorPath(vp)) => {
+                                    new_selected_node = Some(Some(vp.id));
+                                    pending_toggle_bezier = true;
+                                }
+                                _ => {}
                             }
                         }
-                    }
 
-                    // Drag-started: prioritize Bézier handle -> table divider -> move node.
-                    if self.editing_text.is_none()
-                        && response.drag_started()
-                        && let Some(start_pos) = response.interact_pointer_pos()
-                    {
-                        if page_is_pristine {
-                            pending_extract_page = Some(page_index);
-                        }
-
-                        let mut started_sub_drag = false;
-
-                        if self.bezier_edit_mode
-                            && let Some(selected_id) = self.selected_node
-                            && let Some(SceneNode::VectorPath(vp)) = page.node(selected_id)
-                            && let Some((sp_idx, pt_idx, kind)) =
-                                hit_test_bezier_handle(vp, start_pos, media_box, page_rect)
-                            && let Some(origin_point) = vp
-                                .subpaths
-                                .get(sp_idx)
-                                .and_then(|s| s.points.get(pt_idx))
-                                .copied()
+                        // Click to select (node, table cell, or Bézier anchor point).
+                        if self.editing_text.is_none()
+                            && response.clicked()
+                            && let Some(pointer_pos) = response.interact_pointer_pos()
                         {
-                            self.bezier_drag_state = Some(BezierDragState {
-                                page_id,
-                                node_id: vp.id,
-                                subpath_index: sp_idx,
-                                point_index: pt_idx,
-                                kind,
-                                start_pointer: start_pos,
-                                current_pointer: start_pos,
-                                origin_point,
-                                node_transform: vp.transform,
-                            });
-                            new_selected_bezier_point = Some(Some((sp_idx, pt_idx)));
-                            started_sub_drag = true;
+                            if page_is_pristine {
+                                pending_extract_page = Some(page_index);
+                            }
+
+                            let mut handled = false;
+                            if self.bezier_edit_mode
+                                && let Some(selected_id) = self.selected_node
+                                && let Some(SceneNode::VectorPath(vp)) = page.node(selected_id)
+                                && let Some((sp_idx, pt_idx, _kind)) =
+                                    hit_test_bezier_handle(vp, pointer_pos, media_box, page_rect)
+                            {
+                                new_selected_bezier_point = Some(Some((sp_idx, pt_idx)));
+                                handled = true;
+                            }
+
+                            if !handled {
+                                let hit = page.nodes.iter().rev().find(|node| {
+                                    node.bounds().is_some_and(|b| {
+                                        page_rect_to_screen(b, media_box, page_rect)
+                                            .contains(pointer_pos)
+                                    })
+                                });
+                                if let Some(node) = hit {
+                                    new_selected_node = Some(Some(node.id()));
+                                    if let SceneNode::Table(tbl) = node {
+                                        new_selected_table_cell = Some(hit_test_table_cell(
+                                            tbl,
+                                            pointer_pos,
+                                            media_box,
+                                            page_rect,
+                                        ));
+                                    }
+                                } else {
+                                    new_selected_node = Some(None);
+                                }
+                            }
                         }
 
-                        if !started_sub_drag
-                            && let Some(selected_id) = self.selected_node
-                            && let Some(SceneNode::Table(tbl)) = page.node(selected_id)
-                            && let Some(div_drag) = hit_test_table_divider(
-                                page_id, tbl, start_pos, media_box, page_rect,
-                            )
+                        // Drag-started: prioritize Bézier handle -> table divider -> move node.
+                        if self.editing_text.is_none()
+                            && response.drag_started()
+                            && let Some(start_pos) = response.interact_pointer_pos()
                         {
-                            self.table_divider_drag = Some(div_drag);
-                            started_sub_drag = true;
-                        }
+                            if page_is_pristine {
+                                pending_extract_page = Some(page_index);
+                            }
 
-                        if !started_sub_drag {
-                            let hit_node = self
-                                .selected_node
-                                .and_then(|id| {
-                                    let node = page.node(id)?;
-                                    let bounds = node.bounds()?;
-                                    let screen_rect =
-                                        page_rect_to_screen(bounds, media_box, page_rect);
-                                    screen_rect
-                                        .contains(start_pos)
-                                        .then_some((node.id(), bounds))
-                                })
-                                .or_else(|| {
-                                    page.nodes.iter().rev().find_map(|node| {
+                            let mut started_sub_drag = false;
+
+                            if self.bezier_edit_mode
+                                && let Some(selected_id) = self.selected_node
+                                && let Some(SceneNode::VectorPath(vp)) = page.node(selected_id)
+                                && let Some((sp_idx, pt_idx, kind)) =
+                                    hit_test_bezier_handle(vp, start_pos, media_box, page_rect)
+                                && let Some(origin_point) = vp
+                                    .subpaths
+                                    .get(sp_idx)
+                                    .and_then(|s| s.points.get(pt_idx))
+                                    .copied()
+                            {
+                                self.bezier_drag_state = Some(BezierDragState {
+                                    page_id,
+                                    node_id: vp.id,
+                                    subpath_index: sp_idx,
+                                    point_index: pt_idx,
+                                    kind,
+                                    start_pointer: start_pos,
+                                    current_pointer: start_pos,
+                                    origin_point,
+                                    node_transform: vp.transform,
+                                });
+                                new_selected_bezier_point = Some(Some((sp_idx, pt_idx)));
+                                started_sub_drag = true;
+                            }
+
+                            if !started_sub_drag
+                                && let Some(selected_id) = self.selected_node
+                                && let Some(SceneNode::Table(tbl)) = page.node(selected_id)
+                                && let Some(div_drag) = hit_test_table_divider(
+                                    page_id, tbl, start_pos, media_box, page_rect,
+                                )
+                            {
+                                self.table_divider_drag = Some(div_drag);
+                                started_sub_drag = true;
+                            }
+
+                            if !started_sub_drag {
+                                let hit_node = self
+                                    .selected_node
+                                    .and_then(|id| {
+                                        let node = page.node(id)?;
                                         let bounds = node.bounds()?;
                                         let screen_rect =
                                             page_rect_to_screen(bounds, media_box, page_rect);
@@ -4273,190 +4522,204 @@ impl EditPdfApp {
                                             .contains(start_pos)
                                             .then_some((node.id(), bounds))
                                     })
-                                });
+                                    .or_else(|| {
+                                        page.nodes.iter().rev().find_map(|node| {
+                                            let bounds = node.bounds()?;
+                                            let screen_rect =
+                                                page_rect_to_screen(bounds, media_box, page_rect);
+                                            screen_rect
+                                                .contains(start_pos)
+                                                .then_some((node.id(), bounds))
+                                        })
+                                    });
 
-                            if let Some((node_id, origin_bounds)) = hit_node {
-                                self.drag_state = Some(DragState {
-                                    page_id,
-                                    node_id,
-                                    start_pointer: start_pos,
-                                    current_pointer: start_pos,
-                                    origin_bounds,
-                                });
-                                new_selected_node = Some(Some(node_id));
+                                if let Some((node_id, origin_bounds)) = hit_node {
+                                    self.drag_state = Some(DragState {
+                                        page_id,
+                                        node_id,
+                                        start_pointer: start_pos,
+                                        current_pointer: start_pos,
+                                        origin_bounds,
+                                    });
+                                    new_selected_node = Some(Some(node_id));
+                                }
                             }
                         }
-                    }
 
-                    if response.dragged() {
-                        if let Some(drag) = self.bezier_drag_state.as_mut() {
-                            if let Some(pos) = response.interact_pointer_pos() {
-                                drag.current_pointer = pos;
+                        if response.dragged() {
+                            if let Some(drag) = self.bezier_drag_state.as_mut() {
+                                if let Some(pos) = response.interact_pointer_pos() {
+                                    drag.current_pointer = pos;
+                                }
+                            } else if let Some(div_drag) = self.table_divider_drag.as_mut() {
+                                if let Some(pos) = response.interact_pointer_pos() {
+                                    match div_drag {
+                                        TableDividerDrag::Column {
+                                            current_pointer_x,
+                                            node_id,
+                                            ..
+                                        } => {
+                                            *current_pointer_x = pos.x;
+                                            if let Some(SceneNode::Table(tbl)) = page.node(*node_id)
+                                            {
+                                                let tr = page_rect_to_screen(
+                                                    tbl.bounds, media_box, page_rect,
+                                                );
+                                                painter.line_segment(
+                                                    [
+                                                        egui::pos2(pos.x, tr.top()),
+                                                        egui::pos2(pos.x, tr.bottom()),
+                                                    ],
+                                                    egui::Stroke::new(
+                                                        2.0,
+                                                        egui::Color32::from_rgb(147, 51, 234),
+                                                    ),
+                                                );
+                                            }
+                                        }
+                                        TableDividerDrag::Row {
+                                            current_pointer_y,
+                                            node_id,
+                                            ..
+                                        } => {
+                                            *current_pointer_y = pos.y;
+                                            if let Some(SceneNode::Table(tbl)) = page.node(*node_id)
+                                            {
+                                                let tr = page_rect_to_screen(
+                                                    tbl.bounds, media_box, page_rect,
+                                                );
+                                                painter.line_segment(
+                                                    [
+                                                        egui::pos2(tr.left(), pos.y),
+                                                        egui::pos2(tr.right(), pos.y),
+                                                    ],
+                                                    egui::Stroke::new(
+                                                        2.0,
+                                                        egui::Color32::from_rgb(147, 51, 234),
+                                                    ),
+                                                );
+                                            }
+                                        }
+                                    }
+                                }
+                            } else if let Some(drag) = self.drag_state.as_mut() {
+                                if let Some(pos) = response.interact_pointer_pos() {
+                                    drag.current_pointer = pos;
+                                }
+                                let delta = drag.current_pointer - drag.start_pointer;
+                                let preview_rect =
+                                    page_rect_to_screen(drag.origin_bounds, media_box, page_rect)
+                                        .translate(delta);
+                                painter.rect_filled(
+                                    preview_rect,
+                                    0.0,
+                                    egui::Color32::from_rgba_unmultiplied(37, 99, 235, 36),
+                                );
+                                draw_dashed_rect(
+                                    painter,
+                                    preview_rect,
+                                    egui::Stroke::new(2.0, egui::Color32::from_rgb(37, 99, 235)),
+                                    6.0,
+                                    4.0,
+                                );
                             }
-                        } else if let Some(div_drag) = self.table_divider_drag.as_mut() {
-                            if let Some(pos) = response.interact_pointer_pos() {
+                        }
+
+                        if response.drag_stopped() {
+                            if let Some(drag) = self.bezier_drag_state.take() {
+                                let end_pos = response
+                                    .interact_pointer_pos()
+                                    .unwrap_or(drag.current_pointer);
+                                if (end_pos - drag.start_pointer).length() > 0.5 {
+                                    let local_delta = compute_local_delta(
+                                        drag.start_pointer,
+                                        end_pos,
+                                        media_box,
+                                        page_rect,
+                                        drag.node_transform,
+                                    );
+                                    let updated = compute_dragged_bezier_point(
+                                        drag.origin_point,
+                                        drag.kind,
+                                        local_delta,
+                                    );
+                                    pending_bezier_edit = Some((
+                                        drag.page_id,
+                                        drag.node_id,
+                                        drag.subpath_index,
+                                        drag.point_index,
+                                        updated,
+                                    ));
+                                }
+                            } else if let Some(div_drag) = self.table_divider_drag.take() {
+                                let pts_per_px = f64::from(100.0 / self.zoom_percent.max(1.0));
                                 match div_drag {
                                     TableDividerDrag::Column {
-                                        current_pointer_x,
+                                        page_id,
                                         node_id,
+                                        col_index,
+                                        start_pointer_x,
+                                        current_pointer_x,
+                                        start_width,
                                         ..
                                     } => {
-                                        *current_pointer_x = pos.x;
-                                        if let Some(SceneNode::Table(tbl)) = page.node(*node_id) {
-                                            let tr = page_rect_to_screen(
-                                                tbl.bounds, media_box, page_rect,
-                                            );
-                                            painter.line_segment(
-                                                [
-                                                    egui::pos2(pos.x, tr.top()),
-                                                    egui::pos2(pos.x, tr.bottom()),
-                                                ],
-                                                egui::Stroke::new(
-                                                    2.0,
-                                                    egui::Color32::from_rgb(147, 51, 234),
-                                                ),
-                                            );
+                                        let end_x = response
+                                            .interact_pointer_pos()
+                                            .map_or(current_pointer_x, |p| p.x);
+                                        let delta_pt =
+                                            f64::from(end_x - start_pointer_x) * pts_per_px;
+                                        if delta_pt.abs() > 0.5 {
+                                            pending_col_resize = Some((
+                                                page_id,
+                                                node_id,
+                                                col_index,
+                                                (start_width + delta_pt).max(12.0),
+                                            ));
                                         }
                                     }
                                     TableDividerDrag::Row {
-                                        current_pointer_y,
+                                        page_id,
                                         node_id,
+                                        row_index,
+                                        start_pointer_y,
+                                        current_pointer_y,
+                                        start_height,
                                         ..
                                     } => {
-                                        *current_pointer_y = pos.y;
-                                        if let Some(SceneNode::Table(tbl)) = page.node(*node_id) {
-                                            let tr = page_rect_to_screen(
-                                                tbl.bounds, media_box, page_rect,
-                                            );
-                                            painter.line_segment(
-                                                [
-                                                    egui::pos2(tr.left(), pos.y),
-                                                    egui::pos2(tr.right(), pos.y),
-                                                ],
-                                                egui::Stroke::new(
-                                                    2.0,
-                                                    egui::Color32::from_rgb(147, 51, 234),
-                                                ),
-                                            );
+                                        let end_y = response
+                                            .interact_pointer_pos()
+                                            .map_or(current_pointer_y, |p| p.y);
+                                        let delta_pt =
+                                            f64::from(end_y - start_pointer_y) * pts_per_px;
+                                        if delta_pt.abs() > 0.5 {
+                                            pending_row_resize = Some((
+                                                page_id,
+                                                node_id,
+                                                row_index,
+                                                (start_height + delta_pt).max(12.0),
+                                            ));
                                         }
                                     }
                                 }
-                            }
-                        } else if let Some(drag) = self.drag_state.as_mut() {
-                            if let Some(pos) = response.interact_pointer_pos() {
-                                drag.current_pointer = pos;
-                            }
-                            let delta = drag.current_pointer - drag.start_pointer;
-                            let preview_rect =
-                                page_rect_to_screen(drag.origin_bounds, media_box, page_rect)
-                                    .translate(delta);
-                            painter.rect_filled(
-                                preview_rect,
-                                0.0,
-                                egui::Color32::from_rgba_unmultiplied(37, 99, 235, 36),
-                            );
-                            draw_dashed_rect(
-                                painter,
-                                preview_rect,
-                                egui::Stroke::new(2.0, egui::Color32::from_rgb(37, 99, 235)),
-                                6.0,
-                                4.0,
-                            );
-                        }
-                    }
-
-                    if response.drag_stopped() {
-                        if let Some(drag) = self.bezier_drag_state.take() {
-                            let end_pos = response
-                                .interact_pointer_pos()
-                                .unwrap_or(drag.current_pointer);
-                            if (end_pos - drag.start_pointer).length() > 0.5 {
-                                let local_delta = compute_local_delta(
-                                    drag.start_pointer,
-                                    end_pos,
-                                    media_box,
-                                    page_rect,
-                                    drag.node_transform,
-                                );
-                                let updated = compute_dragged_bezier_point(
-                                    drag.origin_point,
-                                    drag.kind,
-                                    local_delta,
-                                );
-                                pending_bezier_edit = Some((
-                                    drag.page_id,
-                                    drag.node_id,
-                                    drag.subpath_index,
-                                    drag.point_index,
-                                    updated,
-                                ));
-                            }
-                        } else if let Some(div_drag) = self.table_divider_drag.take() {
-                            let pts_per_px = f64::from(100.0 / self.zoom_percent.max(1.0));
-                            match div_drag {
-                                TableDividerDrag::Column {
-                                    page_id,
-                                    node_id,
-                                    col_index,
-                                    start_pointer_x,
-                                    current_pointer_x,
-                                    start_width,
-                                    ..
-                                } => {
-                                    let end_x = response
-                                        .interact_pointer_pos()
-                                        .map_or(current_pointer_x, |p| p.x);
-                                    let delta_pt = f64::from(end_x - start_pointer_x) * pts_per_px;
-                                    if delta_pt.abs() > 0.5 {
-                                        pending_col_resize = Some((
-                                            page_id,
-                                            node_id,
-                                            col_index,
-                                            (start_width + delta_pt).max(12.0),
-                                        ));
-                                    }
-                                }
-                                TableDividerDrag::Row {
-                                    page_id,
-                                    node_id,
-                                    row_index,
-                                    start_pointer_y,
-                                    current_pointer_y,
-                                    start_height,
-                                    ..
-                                } => {
-                                    let end_y = response
-                                        .interact_pointer_pos()
-                                        .map_or(current_pointer_y, |p| p.y);
-                                    let delta_pt = f64::from(end_y - start_pointer_y) * pts_per_px;
-                                    if delta_pt.abs() > 0.5 {
-                                        pending_row_resize = Some((
-                                            page_id,
-                                            node_id,
-                                            row_index,
-                                            (start_height + delta_pt).max(12.0),
-                                        ));
-                                    }
+                            } else if let Some(drag) = self.drag_state.take() {
+                                let end_pos = response
+                                    .interact_pointer_pos()
+                                    .unwrap_or(drag.current_pointer);
+                                let dx_screen = end_pos.x - drag.start_pointer.x;
+                                let dy_screen = end_pos.y - drag.start_pointer.y;
+                                let pts_per_px = f64::from(100.0 / self.zoom_percent.max(1.0));
+                                let dx_pt = f64::from(dx_screen) * pts_per_px;
+                                let dy_pt = f64::from(dy_screen) * pts_per_px;
+                                if dx_pt.abs() > 0.5 || dy_pt.abs() > 0.5 {
+                                    pending_move = Some((drag.page_id, drag.node_id, dx_pt, dy_pt));
                                 }
                             }
-                        } else if let Some(drag) = self.drag_state.take() {
-                            let end_pos = response
-                                .interact_pointer_pos()
-                                .unwrap_or(drag.current_pointer);
-                            let dx_screen = end_pos.x - drag.start_pointer.x;
-                            let dy_screen = end_pos.y - drag.start_pointer.y;
-                            let pts_per_px = f64::from(100.0 / self.zoom_percent.max(1.0));
-                            let dx_pt = f64::from(dx_screen) * pts_per_px;
-                            let dy_pt = f64::from(dy_screen) * pts_per_px;
-                            if dx_pt.abs() > 0.5 || dy_pt.abs() > 0.5 {
-                                pending_move = Some((drag.page_id, drag.node_id, dx_pt, dy_pt));
-                            }
                         }
-                    }
 
-                    ui.add_space(16.0);
+                        ui.add_space(pad_x);
+                    });
+                    ui.add_space(pad_y);
                 });
-            });
         });
 
         if let Some(idx) = pending_extract_page {
@@ -4593,17 +4856,43 @@ impl EditPdfApp {
 }
 
 impl eframe::App for EditPdfApp {
-    fn ui(&mut self, ui: &mut egui::Ui, _frame: &mut eframe::Frame) {
+    fn ui(&mut self, ui: &mut egui::Ui, frame: &mut eframe::Frame) {
         let ctx = ui.ctx().clone();
         self.poll_render_worker(&ctx);
         self.handle_keyboard_shortcuts(&ctx);
-        self.render_top_ribbon(ui);
+
+        if self.dirty_since_autosave
+            && self.last_autosave.elapsed().as_secs() >= 45
+            && let Some(doc) = self.document.as_ref()
+        {
+            match self
+                .autosave
+                .save_snapshot(doc, self.selected_file.as_deref())
+            {
+                Ok(()) => {
+                    tracing::debug!("Snapshot di auto-save salvato");
+                }
+                Err(err) => {
+                    tracing::warn!(error = %err, "Auto-save fallito");
+                }
+            }
+            self.last_autosave = Instant::now();
+        }
+
+        self.render_top_ribbon(ui, frame);
         self.render_bottom_status_bar(ui);
         self.render_left_thumbnails(ui);
-        self.render_right_inspector(ui);
-        self.render_central_canvas(ui);
+        self.render_right_inspector(ui, frame);
+        self.render_central_canvas(ui, frame);
+        self.render_recovery_modal(&ctx);
         self.render_password_modal(&ctx);
-        self.render_signature_warning_modal(&ctx);
+        self.render_signature_warning_modal(&ctx, frame);
+    }
+
+    fn on_exit(&mut self) {
+        if self.save_succeeded_cleanly || !self.dirty_since_autosave {
+            self.autosave.clear_recovery();
+        }
     }
 }
 

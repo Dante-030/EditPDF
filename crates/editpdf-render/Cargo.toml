@@ -10,6 +10,7 @@ editpdf-model = { workspace = true }
 hayro = { workspace = true }
 tiny-skia = { workspace = true }
 kurbo = { workspace = true }
+rayon = { workspace = true }
 crossbeam-channel = { workspace = true }
 thiserror = { workspace = true }
 tracing = { workspace = true }

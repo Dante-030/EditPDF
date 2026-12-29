@@ -1,9 +1,9 @@
 //! Integration test harness for EditPDF surgical round-trip fidelity.
 //!
 //! Note: Because `tests/roundtrip_tests.rs` sits at the workspace root (which is a virtual
-//! Cargo workspace without a root `[package]`), these tests serve as the workspace-level
-//! round-trip specification and can also be wired as integration tests once the Milestone 2
-//! surgical exporter (`editpdf-export`) and raster comparison harness (`editpdf-render`) land.
+//! Cargo workspace without a root `[package]`), the full runnable visual round-trip suite
+//! lives in `crates/editpdf-export/tests/visual_roundtrip.rs`. This root file remains as a
+//! high-level specification stub.
 
 #[test]
 #[ignore = "Milestone 2: requires surgical exporter"]

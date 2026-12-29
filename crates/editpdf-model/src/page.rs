@@ -72,6 +72,10 @@ pub struct Page {
     pub nodes: Vec<SceneNode>,
     /// Content stream origins of deleted nodes to suppress during surgical export.
     pub removed_origins: Vec<StreamOrigin>,
+    /// Original page-space bounds of modified or deleted PDF-backed nodes to cover cleanly
+    /// with white background rectangles when surgical operator indices cannot fully isolate
+    /// clustered fragments or nested XObjects.
+    pub redacted_rects: Vec<Rect>,
 }
 
 impl Page {
@@ -88,6 +92,7 @@ impl Page {
             state: PageState::Dirty,
             nodes: Vec::new(),
             removed_origins: Vec::new(),
+            redacted_rects: Vec::new(),
         }
     }
 
@@ -104,6 +109,7 @@ impl Page {
             state: PageState::Pristine,
             nodes: Vec::new(),
             removed_origins: Vec::new(),
+            redacted_rects: Vec::new(),
         }
     }
 

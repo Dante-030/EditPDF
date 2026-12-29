@@ -174,8 +174,10 @@ impl SurgicalPatcher {
                         kept_ops.push(op);
                     }
                     "Q" => {
-                        q_depth = q_depth.saturating_sub(1);
-                        kept_ops.push(op);
+                        if q_depth > 0 {
+                            q_depth -= 1;
+                            kept_ops.push(op);
+                        }
                     }
                     operator if is_drawing_operator(operator) => {
                         let suppressed = is_op_suppressed(draw_op_index, origins_to_remove);
@@ -195,8 +197,16 @@ impl SurgicalPatcher {
             }
         }
 
-        // Balance any unclosed `q` states before appending freshly serialized dirty nodes.
+        // Balance any unclosed `q` states before closing our outer isolation frame.
         for _ in 0..q_depth {
+            kept_ops.push(Operation::new("Q", Vec::new()));
+        }
+
+        // Isolate the original content stream inside `q ... Q` so any top-level CTM
+        // (such as Y-flipping or scaling transforms emitted by Chrome/Word/Skia/Canva),
+        // clip paths, or color state cannot leak into appended redactions or dirty nodes.
+        if !kept_ops.is_empty() {
+            kept_ops.insert(0, Operation::new("q", Vec::new()));
             kept_ops.push(Operation::new("Q", Vec::new()));
         }
 
@@ -213,12 +223,34 @@ impl SurgicalPatcher {
         };
 
         let mut appended = PdfWriterContent::new();
+        let active_box = page.crop_box.unwrap_or(page.media_box);
+        let page_h = active_box.height();
+        for rect in &page.redacted_rects {
+            if !rect.x0.is_finite()
+                || !rect.y0.is_finite()
+                || !rect.x1.is_finite()
+                || !rect.y1.is_finite()
+                || rect.width() <= 0.0
+                || rect.height() <= 0.0
+            {
+                continue;
+            }
+            let x = active_box.x0 + rect.x0 - 1.0;
+            let y = (active_box.y0 + page_h - rect.y1) - 1.0;
+            let w = rect.width() + 2.0;
+            let h = rect.height() + 2.0;
+            appended.save_state();
+            appended.set_fill_rgb(1.0, 1.0, 1.0);
+            appended.rect(x as f32, y as f32, w as f32, h as f32);
+            appended.fill_nonzero();
+            appended.restore_state();
+        }
         for node in &page.nodes {
             serialize_dirty_node(
                 &mut appended,
                 node,
                 Affine::IDENTITY,
-                page.media_box,
+                active_box,
                 image_names,
                 font_name,
                 cid_fonts,
@@ -264,6 +296,67 @@ fn color_to_rgb_f32(color: Color) -> (f32, f32, f32) {
         f32::from(color.g) / 255.0,
         f32::from(color.b) / 255.0,
     )
+}
+
+fn ext_gstate_name(fill_alpha: u8, stroke_alpha: u8) -> String {
+    format!("GS_EditPdf_f{fill_alpha}_s{stroke_alpha}")
+}
+
+fn collect_dirty_ext_gstates(page: &Page) -> HashSet<(u8, u8)> {
+    let mut states = HashSet::new();
+    collect_dirty_ext_gstates_from_nodes(&page.nodes, false, &mut states);
+    states
+}
+
+fn collect_dirty_ext_gstates_from_nodes(
+    nodes: &[SceneNode],
+    parent_dirty: bool,
+    states: &mut HashSet<(u8, u8)>,
+) {
+    for node in nodes {
+        let is_dirty = parent_dirty || node.is_dirty();
+        match node {
+            SceneNode::VectorPath(v) if is_dirty => {
+                let fa = match v.fill {
+                    Some(Paint::Solid(c)) => c.a,
+                    None => 255,
+                };
+                let sa = match &v.stroke {
+                    Some(s) => {
+                        let Paint::Solid(c) = s.paint;
+                        c.a
+                    }
+                    None => 255,
+                };
+                if fa < 255 || sa < 255 {
+                    states.insert((fa, sa));
+                }
+            }
+            SceneNode::Table(table) if is_dirty => {
+                for row in &table.cells {
+                    for cell in row {
+                        if let Some(c) = cell.fill
+                            && c.a < 255
+                        {
+                            states.insert((c.a, 255));
+                        }
+                    }
+                }
+            }
+            SceneNode::Image(img) if is_dirty => {
+                if img.opacity < 1.0 {
+                    let a = (img.opacity.clamp(0.0, 1.0) * 255.0).round() as u8;
+                    if a < 255 {
+                        states.insert((a, a));
+                    }
+                }
+            }
+            SceneNode::Group(group) => {
+                collect_dirty_ext_gstates_from_nodes(&group.children, is_dirty, states);
+            }
+            _ => {}
+        }
+    }
 }
 
 fn emit_bez_path(
@@ -467,6 +560,22 @@ fn serialize_vector_path(
         emit_bez_path(content, clip, combined, media_box);
         content.clip_nonzero();
         content.end_path();
+    }
+
+    let fill_alpha = match node.fill {
+        Some(Paint::Solid(color)) => color.a,
+        None => 255,
+    };
+    let stroke_alpha = match &node.stroke {
+        Some(stroke) => {
+            let Paint::Solid(color) = stroke.paint;
+            color.a
+        }
+        None => 255,
+    };
+    if fill_alpha < 255 || stroke_alpha < 255 {
+        let gs_name = ext_gstate_name(fill_alpha, stroke_alpha);
+        content.set_parameters(Name(gs_name.as_bytes()));
     }
 
     if let Some(Paint::Solid(color)) = node.fill {
@@ -969,9 +1078,17 @@ fn serialize_image_node(
     content.save_state();
 
     if let Some(clip) = &node.clip_path {
-        emit_bez_path(content, clip, parent_transform, media_box);
+        emit_bez_path(content, clip, combined, media_box);
         content.clip_nonzero();
         content.end_path();
+    }
+
+    if node.opacity < 1.0 {
+        let a = (node.opacity.clamp(0.0, 1.0) * 255.0).round() as u8;
+        if a < 255 {
+            let gs_name = ext_gstate_name(a, a);
+            content.set_parameters(Name(gs_name.as_bytes()));
+        }
     }
 
     content.transform(pdf_matrix);
@@ -1022,9 +1139,19 @@ fn serialize_table_node(
 
             if let Some(fill) = cell.fill {
                 let (r, g, b) = color_to_rgb_f32(fill);
-                content.set_fill_rgb(r, g, b);
-                content.rect(rx, ry, rw, rh);
-                content.fill_nonzero();
+                if fill.a < 255 {
+                    content.save_state();
+                    let gs_name = ext_gstate_name(fill.a, 255);
+                    content.set_parameters(Name(gs_name.as_bytes()));
+                    content.set_fill_rgb(r, g, b);
+                    content.rect(rx, ry, rw, rh);
+                    content.fill_nonzero();
+                    content.restore_state();
+                } else {
+                    content.set_fill_rgb(r, g, b);
+                    content.rect(rx, ry, rw, rh);
+                    content.fill_nonzero();
+                }
             }
 
             if let Some(border) = &cell.borders.top {
@@ -1071,31 +1198,21 @@ fn serialize_table_node(
                 content.clip_nonzero();
                 content.end_path();
             }
-            if cell.content.bounds.width() > 0.0 && cell.content.bounds.height() > 0.0 {
-                serialize_text_block(
-                    content,
-                    &cell.content,
-                    Affine::IDENTITY,
-                    media_box,
-                    font_name,
-                    cid_fonts,
-                );
-            } else {
-                let mut positioned = cell.content.clone();
-                let inner_x0 = cell_rect.x0 + cell.padding.left;
-                let inner_y0 = cell_rect.y0 + cell.padding.top;
-                let inner_x1 = (cell_rect.x1 - cell.padding.right).max(inner_x0);
-                let inner_y1 = (cell_rect.y1 - cell.padding.bottom).max(inner_y0);
-                positioned.bounds = Rect::new(inner_x0, inner_y0, inner_x1, inner_y1);
-                serialize_text_block(
-                    content,
-                    &positioned,
-                    Affine::IDENTITY,
-                    media_box,
-                    font_name,
-                    cid_fonts,
-                );
-            }
+            let mut positioned = cell.content.clone();
+            let inner_x0 = cell_rect.x0 + cell.padding.left;
+            let inner_y0 = cell_rect.y0 + cell.padding.top;
+            let inner_x1 = (cell_rect.x1 - cell.padding.right).max(inner_x0);
+            let inner_y1 = (cell_rect.y1 - cell.padding.bottom).max(inner_y0);
+            positioned.bounds = Rect::new(inner_x0, inner_y0, inner_x1, inner_y1);
+            positioned.transform = Affine::IDENTITY;
+            serialize_text_block(
+                content,
+                &positioned,
+                Affine::IDENTITY,
+                media_box,
+                font_name,
+                cid_fonts,
+            );
             content.restore_state();
 
             x += col_w;
@@ -1179,6 +1296,7 @@ impl PdfExporter {
                     && p.source_page_index == Some(i)
                     && p.source_bytes_override.is_none()
                     && p.removed_origins.is_empty()
+                    && p.redacted_rects.is_empty()
             });
 
         let mut target_doc = if !doc.source_bytes.is_empty() {
@@ -1315,10 +1433,12 @@ impl PdfExporter {
         // Surgically patch dirty pages.
         let patcher = SurgicalPatcher::new();
         let mut shared_helv_fonts: HashMap<HelvVariant, ObjectId> = HashMap::new();
+        let mut shared_ext_gstates: HashMap<(u8, u8), ObjectId> = HashMap::new();
 
         for (page, &page_obj_id) in doc.pages.iter().zip(page_obj_ids.iter()) {
             let needs_patch = page.state == PageState::Dirty
                 || !page.removed_origins.is_empty()
+                || !page.redacted_rects.is_empty()
                 || page.nodes.iter().any(SceneNode::is_dirty);
 
             if !needs_patch {
@@ -1387,6 +1507,22 @@ impl PdfExporter {
             } else {
                 embed_fallback_cid_fonts(&mut target_doc, page_obj_id, &non_winansi_requests)?
             };
+
+            let mut ext_gstates: Vec<(u8, u8)> =
+                collect_dirty_ext_gstates(page).into_iter().collect();
+            ext_gstates.sort_unstable();
+            for (fa, sa) in ext_gstates {
+                let gs_id = *shared_ext_gstates.entry((fa, sa)).or_insert_with(|| {
+                    let gs_dict = dictionary! {
+                        "Type" => "ExtGState",
+                        "ca" => Object::Real(f32::from(fa) / 255.0),
+                        "CA" => Object::Real(f32::from(sa) / 255.0),
+                    };
+                    target_doc.add_object(gs_dict)
+                });
+                let gs_name = ext_gstate_name(fa, sa);
+                add_ext_gstate_to_page(&mut target_doc, page_obj_id, &gs_name, gs_id)?;
+            }
 
             let raw_stream = target_doc.get_page_content(page_obj_id);
             let patched_bytes = patcher.patch_content_stream_with_cids(
@@ -1984,12 +2120,63 @@ fn add_font_to_page(
     Ok(())
 }
 
+fn add_ext_gstate_to_page(
+    doc: &mut LopdfDocument,
+    page_id: ObjectId,
+    gs_name: &str,
+    gs_obj_id: ObjectId,
+) -> Result<(), ExportError> {
+    let gs_dict_ref: Option<ObjectId> = {
+        let resources = doc
+            .get_or_create_resources(page_id)
+            .and_then(Object::as_dict_mut)
+            .map_err(|err| {
+                ExportError::PatchFailed(format!("failed to access page /Resources: {err}"))
+            })?;
+
+        if !resources.has(b"ExtGState") {
+            resources.set("ExtGState", Dictionary::new());
+        }
+
+        match resources.get(b"ExtGState") {
+            Ok(Object::Reference(id)) => Some(*id),
+            _ => None,
+        }
+    };
+
+    if let Some(mut gs_dict_id) = gs_dict_ref {
+        while let Ok(Object::Reference(next_id)) = doc.get_object(gs_dict_id) {
+            gs_dict_id = *next_id;
+        }
+        let gs_dict = doc.get_dictionary_mut(gs_dict_id).map_err(|err| {
+            ExportError::PatchFailed(format!("failed to resolve /ExtGState dictionary: {err}"))
+        })?;
+        gs_dict.set(gs_name.as_bytes(), Object::Reference(gs_obj_id));
+    } else {
+        let resources = doc
+            .get_or_create_resources(page_id)
+            .and_then(Object::as_dict_mut)
+            .map_err(|err| {
+                ExportError::PatchFailed(format!("failed to access page /Resources: {err}"))
+            })?;
+        let gs_dict = resources
+            .get_mut(b"ExtGState")
+            .and_then(Object::as_dict_mut)
+            .map_err(|err| {
+                ExportError::PatchFailed(format!("failed to access /ExtGState dictionary: {err}"))
+            })?;
+        gs_dict.set(gs_name.as_bytes(), Object::Reference(gs_obj_id));
+    }
+
+    Ok(())
+}
+
 #[cfg(test)]
 mod tests {
     use editpdf_model::{
-        AddNodeCommand, AnchorPoint, DeleteNodeCommand, DeletePageCommand, EditableSubpath,
-        InsertPageCommand, NodeId, PageId, Paragraph, ReflowMode, ReorderPageCommand,
-        RotatePageCommand, StrokeStyle, TextRun, TextStyle,
+        AddNodeCommand, AnchorPoint, DeleteNodeCommand, DeletePageCommand, EditTextCommand,
+        EditableSubpath, InsertPageCommand, NodeId, PageId, Paragraph, ReflowMode,
+        ReorderPageCommand, RotatePageCommand, StrokeStyle, TextRun, TextStyle,
     };
 
     use super::*;
@@ -2593,6 +2780,188 @@ mod tests {
         assert!(
             content_str.lines().any(|line| line.trim() == "B"),
             "fill+stroke operator 'B' should be present, got:\n{content_str}"
+        );
+    }
+
+    #[test]
+    fn redacted_rects_emit_white_cover_and_clear_on_undo() {
+        let orig_bytes = build_sample_pdf_bytes(1, false);
+        let mut doc = model_from_sample_pdf(orig_bytes, 1);
+
+        let pdf_backed_text = SceneNode::TextBlock(TextBlockNode {
+            id: NodeId(1),
+            origin: Some(StreamOrigin {
+                content_stream_index: 0,
+                op_range: 0..1,
+                xobject_path: Vec::new(),
+            }),
+            dirty: false,
+            bounds: Rect::new(72.0, 100.0, 200.0, 120.0),
+            transform: Affine::IDENTITY,
+            paragraphs: vec![Paragraph {
+                runs: vec![TextRun {
+                    text: String::from("Page 1"),
+                    style: TextStyle::default(),
+                }],
+                ..Paragraph::default()
+            }],
+            reflow_mode: ReflowMode::AutoWrap,
+        });
+        doc.page_mut(PageId(1))
+            .expect("page 1 exists")
+            .nodes
+            .push(pdf_backed_text);
+
+        doc.execute_command(Box::new(EditTextCommand::new(
+            PageId(1),
+            NodeId(1),
+            vec![Paragraph {
+                runs: vec![TextRun {
+                    text: String::from("Updated Text"),
+                    style: TextStyle::default(),
+                }],
+                ..Paragraph::default()
+            }],
+        )))
+        .expect("edit text should succeed");
+
+        assert_eq!(
+            doc.page(PageId(1))
+                .expect("page 1 exists")
+                .redacted_rects
+                .len(),
+            1
+        );
+
+        let exported = PdfExporter::new()
+            .export_to_bytes(&doc, &SaveOptions::default())
+            .expect("export with redacted rect should succeed");
+
+        let reloaded = LopdfDocument::load_mem(&exported).expect("reloaded PDF must be valid");
+        let page_id = reloaded.page_iter().next().expect("page 0");
+        let content_bytes = reloaded.get_page_content(page_id);
+        let content_str = String::from_utf8_lossy(&content_bytes);
+
+        assert!(
+            content_str.contains("1 1 1 rg"),
+            "white fill operator '1 1 1 rg' should be present, got:\n{content_str}"
+        );
+
+        let decoded = LopdfContent::decode(&content_bytes).expect("patched stream must decode");
+        let ops = &decoded.operations;
+        let has_white_cover = ops.windows(3).any(|w| {
+            let is_white_rg = w[0].operator == "rg"
+                && w[0].operands.len() == 3
+                && w[0].operands.iter().all(|o| match o {
+                    Object::Integer(v) => *v == 1,
+                    Object::Real(v) => (*v - 1.0).abs() < 1e-4,
+                    _ => false,
+                });
+            let is_re = w[1].operator == "re" && w[1].operands.len() == 4;
+            let is_f = w[2].operator == "f";
+            is_white_rg && is_re && is_f
+        });
+        assert!(
+            has_white_cover,
+            "expected '1 1 1 rg' + 're' + 'f' white cover sequence, got:\n{content_str}"
+        );
+        assert!(
+            content_str.contains("Updated Text"),
+            "updated text should be present, got:\n{content_str}"
+        );
+
+        doc.undo().expect("undo should succeed");
+        assert!(
+            doc.page(PageId(1))
+                .expect("page 1 exists")
+                .redacted_rects
+                .is_empty()
+        );
+    }
+
+    #[test]
+    fn translucent_vector_fill_registers_ext_gstate_and_emits_gs_operator() {
+        let mut doc = Document::new_empty();
+        let page = Page::new_blank(PageId(1), Rect::new(0.0, 0.0, 595.0, 842.0));
+        doc.pages.push(page);
+
+        let highlight_node = SceneNode::VectorPath(VectorPathNode {
+            id: NodeId(1),
+            origin: None,
+            dirty: true,
+            subpaths: vec![EditableSubpath {
+                points: vec![
+                    AnchorPoint::corner(Point::new(72.0, 100.0)),
+                    AnchorPoint::corner(Point::new(220.0, 100.0)),
+                    AnchorPoint::corner(Point::new(220.0, 124.0)),
+                    AnchorPoint::corner(Point::new(72.0, 124.0)),
+                ],
+                closed: true,
+            }],
+            fill: Some(Paint::Solid(Color::rgba(233, 87, 11, 70))),
+            stroke: None,
+            transform: Affine::IDENTITY,
+            clip_path: None,
+        });
+        doc.execute_command(Box::new(AddNodeCommand::new(PageId(1), highlight_node)))
+            .expect("add translucent vector path");
+
+        let exported = PdfExporter::new()
+            .export_to_bytes(&doc, &SaveOptions::default())
+            .expect("export with translucent fill should succeed");
+
+        let reloaded = LopdfDocument::load_mem(&exported).expect("reloaded PDF must be valid");
+        let page_id = reloaded.page_iter().next().expect("page 0");
+
+        let (resources_opt, _) = reloaded
+            .get_page_resources(page_id)
+            .expect("page resources");
+        let resources = resources_opt.expect("page must have /Resources");
+        let ext_gstate_dict = match resources
+            .get(b"ExtGState")
+            .expect("page must have /ExtGState")
+        {
+            Object::Reference(id) => reloaded
+                .get_dictionary(*id)
+                .expect("referenced /ExtGState dictionary must exist"),
+            Object::Dictionary(d) => d,
+            other => panic!("unexpected /ExtGState object: {other:?}"),
+        };
+
+        let expected_name = ext_gstate_name(70, 255);
+        let gs_entry = match ext_gstate_dict
+            .get(expected_name.as_bytes())
+            .expect("registered ExtGState entry must exist")
+        {
+            Object::Reference(id) => reloaded
+                .get_dictionary(*id)
+                .expect("referenced ExtGState object must exist"),
+            Object::Dictionary(d) => d,
+            other => panic!("unexpected ExtGState entry: {other:?}"),
+        };
+
+        let ca = match gs_entry.get(b"ca").expect("/ca must be present") {
+            Object::Real(v) => *v,
+            Object::Integer(v) => *v as f32,
+            other => panic!("unexpected /ca value: {other:?}"),
+        };
+        assert!(ca < 1.0, "expected /ca < 1.0, got {ca}");
+        assert!(
+            (ca - (70.0_f32 / 255.0)).abs() < 1e-4,
+            "expected /ca ~= 70/255, got {ca}"
+        );
+
+        let content_bytes = reloaded.get_page_content(page_id);
+        let content_str = String::from_utf8_lossy(&content_bytes);
+        assert!(
+            content_str.contains(&format!("/{expected_name} gs")),
+            "expected '/{expected_name} gs' in content stream, got:\n{content_str}"
+        );
+
+        let decoded = LopdfContent::decode(&content_bytes).expect("content stream must decode");
+        assert!(
+            decoded.operations.iter().any(|op| op.operator == "gs"),
+            "decoded content stream must contain 'gs' operator"
         );
     }
 }
