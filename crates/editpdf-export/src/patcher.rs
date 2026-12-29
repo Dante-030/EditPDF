@@ -15,6 +15,7 @@ use pdf_writer::types::{LineCapStyle, LineJoinStyle};
 use pdf_writer::{Content as PdfWriterContent, Name, Str};
 
 use crate::error::ExportError;
+use crate::piece_info::{page_has_piece_info_nodes, write_page_piece_info};
 
 /// Standard Type 1 Helvetica family resource names registered on demand on dirty pages.
 const DEFAULT_FONT_NAME: &str = "F_EditPdf_Helv";
@@ -978,6 +979,27 @@ fn serialize_image_node(
     content.restore_state();
 }
 
+fn emit_border_line(
+    content: &mut PdfWriterContent,
+    border: &editpdf_model::BorderStyle,
+    p0: Point,
+    p1: Point,
+    media_box: Rect,
+) {
+    let width = border.width.max(0.0) as f32;
+    if width <= 0.0 {
+        return;
+    }
+    let (r, g, b) = color_to_rgb_f32(border.color);
+    let (x0, y0) = to_pdf_point(p0, media_box);
+    let (x1, y1) = to_pdf_point(p1, media_box);
+    content.set_stroke_rgb(r, g, b);
+    content.set_line_width(width);
+    content.move_to(x0, y0);
+    content.line_to(x1, y1);
+    content.stroke();
+}
+
 fn serialize_table_node(
     content: &mut PdfWriterContent,
     table: &TableNode,
@@ -994,34 +1016,88 @@ fn serialize_table_node(
         for (col_idx, cell) in row.iter().enumerate() {
             let col_w = table.col_widths.get(col_idx).copied().unwrap_or(60.0);
             let cell_rect = Rect::new(x, y, x + col_w, y + row_h);
+            let (rx, ry) = to_pdf_point(Point::new(cell_rect.x0, cell_rect.y1), media_box);
+            let rw = cell_rect.width().max(0.0) as f32;
+            let rh = cell_rect.height().max(0.0) as f32;
 
             if let Some(fill) = cell.fill {
                 let (r, g, b) = color_to_rgb_f32(fill);
-                let (rx, ry) = to_pdf_point(Point::new(cell_rect.x0, cell_rect.y1), media_box);
                 content.set_fill_rgb(r, g, b);
-                content.rect(rx, ry, cell_rect.width() as f32, cell_rect.height() as f32);
+                content.rect(rx, ry, rw, rh);
                 content.fill_nonzero();
             }
 
             if let Some(border) = &cell.borders.top {
-                let (r, g, b) = color_to_rgb_f32(border.color);
-                let (x0, y0) = to_pdf_point(Point::new(cell_rect.x0, cell_rect.y0), media_box);
-                let (x1, y1) = to_pdf_point(Point::new(cell_rect.x1, cell_rect.y0), media_box);
-                content.set_stroke_rgb(r, g, b);
-                content.set_line_width(border.width.max(0.0) as f32);
-                content.move_to(x0, y0);
-                content.line_to(x1, y1);
-                content.stroke();
+                emit_border_line(
+                    content,
+                    border,
+                    Point::new(cell_rect.x0, cell_rect.y0),
+                    Point::new(cell_rect.x1, cell_rect.y0),
+                    media_box,
+                );
+            }
+            if let Some(border) = &cell.borders.right {
+                emit_border_line(
+                    content,
+                    border,
+                    Point::new(cell_rect.x1, cell_rect.y0),
+                    Point::new(cell_rect.x1, cell_rect.y1),
+                    media_box,
+                );
+            }
+            if let Some(border) = &cell.borders.bottom {
+                emit_border_line(
+                    content,
+                    border,
+                    Point::new(cell_rect.x0, cell_rect.y1),
+                    Point::new(cell_rect.x1, cell_rect.y1),
+                    media_box,
+                );
+            }
+            if let Some(border) = &cell.borders.left {
+                emit_border_line(
+                    content,
+                    border,
+                    Point::new(cell_rect.x0, cell_rect.y0),
+                    Point::new(cell_rect.x0, cell_rect.y1),
+                    media_box,
+                );
             }
 
-            serialize_text_block(
-                content,
-                &cell.content,
-                Affine::IDENTITY,
-                media_box,
-                font_name,
-                cid_fonts,
-            );
+            // Clip cell text to cell bounds and position cleanly with cell padding.
+            content.save_state();
+            if rw > 0.0 && rh > 0.0 {
+                content.rect(rx, ry, rw, rh);
+                content.clip_nonzero();
+                content.end_path();
+            }
+            if cell.content.bounds.width() > 0.0 && cell.content.bounds.height() > 0.0 {
+                serialize_text_block(
+                    content,
+                    &cell.content,
+                    Affine::IDENTITY,
+                    media_box,
+                    font_name,
+                    cid_fonts,
+                );
+            } else {
+                let mut positioned = cell.content.clone();
+                let inner_x0 = cell_rect.x0 + cell.padding.left;
+                let inner_y0 = cell_rect.y0 + cell.padding.top;
+                let inner_x1 = (cell_rect.x1 - cell.padding.right).max(inner_x0);
+                let inner_y1 = (cell_rect.y1 - cell.padding.bottom).max(inner_y0);
+                positioned.bounds = Rect::new(inner_x0, inner_y0, inner_x1, inner_y1);
+                serialize_text_block(
+                    content,
+                    &positioned,
+                    Affine::IDENTITY,
+                    media_box,
+                    font_name,
+                    cid_fonts,
+                );
+            }
+            content.restore_state();
+
             x += col_w;
         }
         y += row_h;
@@ -1246,6 +1322,9 @@ impl PdfExporter {
                 || page.nodes.iter().any(SceneNode::is_dirty);
 
             if !needs_patch {
+                if options.embed_piece_info && page_has_piece_info_nodes(page) {
+                    write_page_piece_info(&mut target_doc, page_obj_id, page)?;
+                }
                 continue;
             }
 
@@ -1325,6 +1404,10 @@ impl PdfExporter {
                 ExportError::PatchFailed(format!("failed to update page /Contents: {err}"))
             })?;
             page_dict.set("Contents", Object::Reference(stream_id));
+
+            if options.embed_piece_info {
+                write_page_piece_info(&mut target_doc, page_obj_id, page)?;
+            }
         }
 
         // Update /Pages root dictionary with the new page list and count.
@@ -2240,6 +2323,276 @@ mod tests {
         assert!(
             content_str.lines().any(|line| line.trim() == "S"),
             "underline stroke operator 'S' should be present, got:\n{content_str}"
+        );
+    }
+
+    #[test]
+    fn piece_info_written_when_enabled_and_omitted_when_disabled() {
+        use editpdf_model::{BorderStyle, CellBorders, CellPadding, TableCell};
+
+        let mut doc = Document::new_empty();
+        let page = Page::new_blank(PageId(1), Rect::new(0.0, 0.0, 595.0, 842.0));
+        doc.pages.push(page);
+
+        let text_node = SceneNode::TextBlock(TextBlockNode {
+            id: NodeId(1),
+            origin: None,
+            dirty: true,
+            bounds: Rect::new(50.0, 60.0, 250.0, 100.0),
+            transform: Affine::IDENTITY,
+            paragraphs: vec![
+                Paragraph {
+                    runs: vec![TextRun {
+                        text: String::from("Line One"),
+                        style: TextStyle {
+                            font_size: 14.0,
+                            bold: true,
+                            italic: false,
+                            underline: true,
+                            color: Color::rgb(10, 20, 30),
+                            ..TextStyle::default()
+                        },
+                    }],
+                    ..Paragraph::default()
+                },
+                Paragraph {
+                    runs: vec![TextRun {
+                        text: String::from("Line Two"),
+                        style: TextStyle::default(),
+                    }],
+                    ..Paragraph::default()
+                },
+            ],
+            reflow_mode: ReflowMode::AutoWrap,
+        });
+        doc.execute_command(Box::new(AddNodeCommand::new(PageId(1), text_node)))
+            .expect("add text block");
+
+        let cell_tb = TextBlockNode {
+            id: NodeId(100),
+            origin: None,
+            dirty: true,
+            bounds: Rect::ZERO,
+            transform: Affine::IDENTITY,
+            paragraphs: vec![Paragraph {
+                runs: vec![TextRun {
+                    text: String::from("Cell A1"),
+                    style: TextStyle::default(),
+                }],
+                ..Paragraph::default()
+            }],
+            reflow_mode: ReflowMode::AutoWrap,
+        };
+        let table_node = SceneNode::Table(TableNode {
+            id: NodeId(2),
+            origins: Vec::new(),
+            dirty: true,
+            bounds: Rect::new(50.0, 140.0, 170.0, 180.0),
+            col_widths: vec![120.0],
+            row_heights: vec![40.0],
+            cells: vec![vec![TableCell {
+                content: cell_tb,
+                rowspan: 1,
+                colspan: 1,
+                borders: CellBorders::all(BorderStyle {
+                    width: 1.5,
+                    color: Color::BLACK,
+                }),
+                fill: Some(Color::rgb(240, 240, 240)),
+                padding: CellPadding::default(),
+            }]],
+        });
+        doc.execute_command(Box::new(AddNodeCommand::new(PageId(1), table_node)))
+            .expect("add table node");
+
+        let exporter = PdfExporter::new();
+
+        // Enabled: /PieceInfo -> /EditPDF -> /Private -> /Version 1, /Nodes [TextBlock, Table]
+        let bytes_enabled = exporter
+            .export_to_bytes(
+                &doc,
+                &SaveOptions {
+                    embed_piece_info: true,
+                    ..SaveOptions::default()
+                },
+            )
+            .expect("export with piece_info enabled");
+        let reloaded = LopdfDocument::load_mem(&bytes_enabled).expect("reload PDF");
+        let page_id = reloaded.page_iter().next().expect("page 0");
+        let page_dict = reloaded.get_dictionary(page_id).expect("page dict");
+        let piece_info = page_dict
+            .get(b"PieceInfo")
+            .and_then(Object::as_dict)
+            .expect("/PieceInfo must exist");
+        let editpdf = piece_info
+            .get(b"EditPDF")
+            .and_then(Object::as_dict)
+            .expect("/EditPDF must exist");
+        assert!(editpdf.has(b"LastModified"));
+        let private = editpdf
+            .get(b"Private")
+            .and_then(Object::as_dict)
+            .expect("/Private must exist");
+        assert_eq!(
+            private.get(b"Version").and_then(Object::as_i64).ok(),
+            Some(1)
+        );
+        let nodes = private
+            .get(b"Nodes")
+            .and_then(Object::as_array)
+            .expect("/Nodes must be an array");
+        assert_eq!(nodes.len(), 2);
+
+        // Disabled: /PieceInfo must be omitted.
+        let bytes_disabled = exporter
+            .export_to_bytes(
+                &doc,
+                &SaveOptions {
+                    embed_piece_info: false,
+                    ..SaveOptions::default()
+                },
+            )
+            .expect("export with piece_info disabled");
+        let reloaded_disabled =
+            LopdfDocument::load_mem(&bytes_disabled).expect("reload PDF without piece_info");
+        let page_id_disabled = reloaded_disabled.page_iter().next().expect("page 0");
+        let page_dict_disabled = reloaded_disabled
+            .get_dictionary(page_id_disabled)
+            .expect("page dict");
+        assert!(!page_dict_disabled.has(b"PieceInfo"));
+    }
+
+    #[test]
+    fn dirty_table_and_cubic_bezier_export_produce_valid_reloadable_pdf() {
+        use editpdf_model::{BorderStyle, CellBorders, CellPadding, TableCell};
+
+        let mut doc = Document::new_empty();
+        let page = Page::new_blank(PageId(1), Rect::new(0.0, 0.0, 595.0, 842.0));
+        doc.pages.push(page);
+
+        let multiline_cell = TableCell {
+            content: TextBlockNode {
+                id: NodeId(200),
+                origin: None,
+                dirty: true,
+                bounds: Rect::ZERO,
+                transform: Affine::IDENTITY,
+                paragraphs: vec![
+                    Paragraph {
+                        runs: vec![TextRun {
+                            text: String::from("Header"),
+                            style: TextStyle {
+                                bold: true,
+                                font_size: 11.0,
+                                ..TextStyle::default()
+                            },
+                        }],
+                        ..Paragraph::default()
+                    },
+                    Paragraph {
+                        runs: vec![TextRun {
+                            text: String::from("Subline"),
+                            style: TextStyle::default(),
+                        }],
+                        ..Paragraph::default()
+                    },
+                ],
+                reflow_mode: ReflowMode::AutoWrap,
+            },
+            rowspan: 1,
+            colspan: 1,
+            borders: CellBorders {
+                top: Some(BorderStyle {
+                    width: 1.0,
+                    color: Color::rgb(0, 0, 0),
+                }),
+                right: Some(BorderStyle {
+                    width: 0.75,
+                    color: Color::rgb(64, 64, 64),
+                }),
+                bottom: Some(BorderStyle {
+                    width: 1.5,
+                    color: Color::rgb(0, 0, 128),
+                }),
+                left: Some(BorderStyle {
+                    width: 0.75,
+                    color: Color::rgb(64, 64, 64),
+                }),
+            },
+            fill: Some(Color::rgb(230, 240, 255)),
+            padding: CellPadding::uniform(4.0),
+        };
+
+        let table = SceneNode::Table(TableNode {
+            id: NodeId(10),
+            origins: Vec::new(),
+            dirty: true,
+            bounds: Rect::new(60.0, 80.0, 220.0, 140.0),
+            col_widths: vec![160.0],
+            row_heights: vec![60.0],
+            cells: vec![vec![multiline_cell]],
+        });
+        doc.execute_command(Box::new(AddNodeCommand::new(PageId(1), table)))
+            .expect("add table");
+
+        let bezier = SceneNode::VectorPath(VectorPathNode {
+            id: NodeId(11),
+            origin: None,
+            dirty: true,
+            subpaths: vec![EditableSubpath {
+                points: vec![
+                    AnchorPoint::smooth(
+                        Point::new(100.0, 250.0),
+                        None,
+                        Some(Point::new(140.0, 200.0)),
+                    ),
+                    AnchorPoint::smooth(
+                        Point::new(260.0, 250.0),
+                        Some(Point::new(220.0, 300.0)),
+                        None,
+                    ),
+                ],
+                closed: false,
+            }],
+            fill: Some(Paint::Solid(Color::rgb(255, 220, 180))),
+            stroke: Some(StrokeStyle {
+                paint: Paint::Solid(Color::rgb(20, 80, 160)),
+                width: 2.0,
+                line_cap: LineCap::Round,
+                line_join: LineJoin::Round,
+                miter_limit: 4.0,
+                dash_pattern: vec![6.0, 3.0],
+                dash_offset: 1.0,
+            }),
+            transform: Affine::IDENTITY,
+            clip_path: None,
+        });
+        doc.execute_command(Box::new(AddNodeCommand::new(PageId(1), bezier)))
+            .expect("add cubic bezier");
+
+        let exported = PdfExporter::new()
+            .export_to_bytes(&doc, &SaveOptions::default())
+            .expect("export table + bezier");
+
+        let reloaded = LopdfDocument::load_mem(&exported).expect("reloaded PDF must be valid");
+        let page_id = reloaded.page_iter().next().expect("page 0");
+        let content_bytes = reloaded.get_page_content(page_id);
+        let content_str = String::from_utf8_lossy(&content_bytes);
+
+        assert!(content_str.contains("Header"));
+        assert!(content_str.contains("Subline"));
+        // Cubic Bézier operator `c`, dash pattern `d`, and fill+stroke `B`.
+        assert!(
+            content_str.contains(" c\n") || content_str.contains(" c "),
+            "cubic bezier operator 'c' should be present, got:\n{content_str}"
+        );
+        assert!(
+            content_str.contains("] 1 d"),
+            "dash pattern operator 'd' should be present, got:\n{content_str}"
+        );
+        assert!(
+            content_str.lines().any(|line| line.trim() == "B"),
+            "fill+stroke operator 'B' should be present, got:\n{content_str}"
         );
     }
 }

@@ -10,9 +10,13 @@ pub mod table;
 pub mod vector;
 
 pub use command::{
-    AddNodeCommand, CropImageCommand, DeleteNodeCommand, DeletePageCommand, EditCommand,
-    EditTextCommand, InsertPageCommand, MoveNodeCommand, ReorderPageCommand, ReplaceImageCommand,
-    ReplaceTextBatchCommand, ResizeNodeCommand, RotatePageCommand, StyleTextCommand, UndoRedoStack,
+    AddNodeCommand, CropImageCommand, DeleteBezierPointCommand, DeleteNodeCommand,
+    DeletePageCommand, DeleteTableColumnCommand, DeleteTableRowCommand, EditBezierPointCommand,
+    EditCommand, EditTableCellCommand, EditTextCommand, InsertBezierPointCommand,
+    InsertPageCommand, InsertTableColumnCommand, InsertTableRowCommand, MoveNodeCommand,
+    ReorderNodeZOrderCommand, ReorderPageCommand, ReplaceImageCommand, ReplaceTextBatchCommand,
+    ResizeNodeCommand, ResizeTableColumnCommand, ResizeTableRowCommand, RotatePageCommand,
+    StyleTableCellCommand, StyleTextCommand, StyleVectorCommand, UndoRedoStack,
 };
 pub use document::{
     Document, DocumentMetadata, FontResource, FontResourceId, ImageResource, ImageResourceId,

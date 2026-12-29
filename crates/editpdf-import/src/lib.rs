@@ -4,15 +4,21 @@ pub mod clustering;
 pub mod device;
 pub mod error;
 pub mod ocr;
+pub mod piece_info;
+pub mod tables;
 
 pub use clustering::cluster_page_nodes;
 pub use device::SceneGraphBuilderDevice;
 pub use error::ImportError;
 pub use ocr::{OcrProvider, OcrResult};
+pub use piece_info::read_page_piece_info;
+pub use tables::detect_tables;
 
 use std::sync::Arc;
 
-use editpdf_model::{Document, DocumentMetadata, Page, PageId, PageState, Rotation, SecurityState};
+use editpdf_model::{
+    Document, DocumentMetadata, NodeId, Page, PageId, PageState, Rotation, SceneNode, SecurityState,
+};
 use hayro_interpret::{
     Context, InterpreterCache, InterpreterSettings, RectExt, TransformExt, interpret_page,
 };
@@ -126,6 +132,29 @@ pub fn extract_page_scene_graph(
     }
 
     cluster_page_nodes(&mut nodes);
+    detect_tables(&mut nodes);
+
+    if let Some(mut saved_nodes) =
+        read_page_piece_info(&doc.source_bytes, password, source_page_index)
+        && !saved_nodes.is_empty()
+    {
+        let saved_bounds: Vec<Rect> = saved_nodes.iter().filter_map(SceneNode::bounds).collect();
+
+        nodes.retain(|node| match node {
+            SceneNode::Image(_) | SceneNode::Group(_) => true,
+            SceneNode::VectorPath(_) => node
+                .bounds()
+                .is_none_or(|vp_rect| !saved_bounds.iter().any(|sb| rects_overlap(vp_rect, *sb))),
+            SceneNode::Table(_) | SceneNode::TextBlock(_) => false,
+        });
+
+        let id_offset = nodes.iter().map(|n| n.id().0).max().unwrap_or(0);
+        if id_offset > 0 {
+            offset_node_ids(&mut saved_nodes, id_offset);
+        }
+
+        nodes.extend(saved_nodes);
+    }
 
     let page = &mut doc.pages[page_index];
     page.nodes = nodes;
@@ -134,6 +163,33 @@ pub fn extract_page_scene_graph(
     }
 
     Ok(())
+}
+
+fn rects_overlap(a: Rect, b: Rect) -> bool {
+    const TOL: f64 = 1.0;
+    a.x0 <= b.x1 + TOL && a.x1 >= b.x0 - TOL && a.y0 <= b.y1 + TOL && a.y1 >= b.y0 - TOL
+}
+
+fn offset_node_ids(nodes: &mut [SceneNode], offset: u64) {
+    for node in nodes {
+        match node {
+            SceneNode::TextBlock(tb) => tb.id = NodeId(tb.id.0 + offset),
+            SceneNode::Table(table) => {
+                table.id = NodeId(table.id.0 + offset);
+                for row in &mut table.cells {
+                    for cell in row {
+                        cell.content.id = NodeId(cell.content.id.0 + offset);
+                    }
+                }
+            }
+            SceneNode::Image(img) => img.id = NodeId(img.id.0 + offset),
+            SceneNode::VectorPath(vp) => vp.id = NodeId(vp.id.0 + offset),
+            SceneNode::Group(g) => {
+                g.id = NodeId(g.id.0 + offset);
+                offset_node_ids(&mut g.children, offset);
+            }
+        }
+    }
 }
 
 fn open_hayro_pdf(source_bytes: Arc<Vec<u8>>, password: Option<&str>) -> Result<Pdf, ImportError> {

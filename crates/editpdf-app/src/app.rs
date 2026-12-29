@@ -7,11 +7,15 @@ use std::sync::Arc;
 use editpdf_export::{ExportError, PdfExporter, SaveOptions};
 use editpdf_import::{ImportError, ImportOptions};
 use editpdf_model::{
-    AddNodeCommand, AnchorPoint, Color, CropImageCommand, DeleteNodeCommand, DeletePageCommand,
-    Document, EditCommand, EditTextCommand, EditableSubpath, ImageNode, ImageResource,
-    InsertPageCommand, MoveNodeCommand, NodeId, Page, PageId, PageState, Paint, Paragraph,
-    ReflowMode, ReorderPageCommand, ReplaceImageCommand, ReplaceTextBatchCommand,
-    ResizeNodeCommand, RotatePageCommand, SceneNode, StrokeStyle, StyleTextCommand, TextAlign,
+    AddNodeCommand, AnchorPoint, BorderStyle, CellBorders, CellPadding, Color, CropImageCommand,
+    DeleteBezierPointCommand, DeleteNodeCommand, DeletePageCommand, DeleteTableColumnCommand,
+    DeleteTableRowCommand, Document, EditBezierPointCommand, EditCommand, EditTableCellCommand,
+    EditTextCommand, EditableSubpath, ImageNode, ImageResource, InsertBezierPointCommand,
+    InsertPageCommand, InsertTableColumnCommand, InsertTableRowCommand, MoveNodeCommand, NodeId,
+    Page, PageId, PageState, Paint, Paragraph, ReflowMode, ReorderNodeZOrderCommand,
+    ReorderPageCommand, ReplaceImageCommand, ReplaceTextBatchCommand, ResizeNodeCommand,
+    ResizeTableColumnCommand, ResizeTableRowCommand, RotatePageCommand, SceneNode, StrokeStyle,
+    StyleTableCellCommand, StyleTextCommand, StyleVectorCommand, TableCell, TableNode, TextAlign,
     TextBlockNode, TextRun, TextStyle, VectorPathNode,
 };
 use editpdf_render::{AsyncRenderWorker, RenderRequest, RenderedTile, TileKey, render_live_layer};
@@ -99,11 +103,56 @@ enum ThumbnailAction {
     InsertBlankAfterCurrent,
 }
 
-/// Active in-place text editing session over a [`TextBlockNode`].
+/// Which divider of a [`TableNode`] is currently being dragged.
+#[derive(Debug, Clone, Copy)]
+enum TableDividerDrag {
+    Column {
+        page_id: PageId,
+        node_id: NodeId,
+        col_index: usize,
+        start_pointer_x: f32,
+        current_pointer_x: f32,
+        start_width: f64,
+    },
+    Row {
+        page_id: PageId,
+        node_id: NodeId,
+        row_index: usize,
+        start_pointer_y: f32,
+        current_pointer_y: f32,
+        start_height: f64,
+    },
+}
+
+/// Which control handle of a Bézier [`AnchorPoint`] is being dragged.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum BezierHandleKind {
+    Anchor,
+    HandleIn,
+    HandleOut,
+}
+
+/// Active drag state for editing a Bézier anchor or control handle.
+#[derive(Debug, Clone, Copy)]
+struct BezierDragState {
+    page_id: PageId,
+    node_id: NodeId,
+    subpath_index: usize,
+    point_index: usize,
+    kind: BezierHandleKind,
+    start_pointer: egui::Pos2,
+    current_pointer: egui::Pos2,
+    origin_point: AnchorPoint,
+    node_transform: Affine,
+}
+
+/// Active in-place text editing session over a [`TextBlockNode`] or [`TableNode`] cell.
 #[derive(Debug, Clone)]
 struct TextEditSession {
     page_id: PageId,
     node_id: NodeId,
+    /// When `Some((row, col))`, edits that cell of a `TableNode` instead of a `TextBlockNode`.
+    table_cell: Option<(usize, usize)>,
     buffer: String,
     original_text: String,
     request_focus: bool,
@@ -113,10 +162,68 @@ struct TextEditSession {
 enum InspectorAction {
     SelectNode(NodeId),
     StartEditText(PageId, NodeId),
-    ApplyScale { scale_x: f64, scale_y: f64 },
+    StartEditTableCell(PageId, NodeId, usize, usize),
+    ApplyScale {
+        scale_x: f64,
+        scale_y: f64,
+    },
     DeleteSelected,
     ReplaceSelectedImage,
     CropSelectedImage(Option<kurbo::BezPath>),
+    ReorderNode {
+        page_id: PageId,
+        node_id: NodeId,
+        new_index: usize,
+    },
+    TableInsertRow {
+        page_id: PageId,
+        node_id: NodeId,
+        row_index: usize,
+        height: f64,
+    },
+    TableDeleteRow {
+        page_id: PageId,
+        node_id: NodeId,
+        row_index: usize,
+    },
+    TableInsertCol {
+        page_id: PageId,
+        node_id: NodeId,
+        col_index: usize,
+        width: f64,
+    },
+    TableDeleteCol {
+        page_id: PageId,
+        node_id: NodeId,
+        col_index: usize,
+    },
+    StyleTableCell {
+        page_id: PageId,
+        node_id: NodeId,
+        row: usize,
+        col: usize,
+        fill: Option<Color>,
+        borders: CellBorders,
+    },
+    ToggleBezierEdit,
+    BezierInsertPoint {
+        page_id: PageId,
+        node_id: NodeId,
+    },
+    BezierDeletePoint {
+        page_id: PageId,
+        node_id: NodeId,
+    },
+    BezierToggleSmooth {
+        page_id: PageId,
+        node_id: NodeId,
+    },
+    StyleVector {
+        page_id: PageId,
+        node_id: NodeId,
+        fill: Option<Paint>,
+        stroke: Option<StrokeStyle>,
+    },
 }
 
 /// Top-level application state for the EditPDF desktop editor.
@@ -149,6 +256,12 @@ pub struct EditPdfApp {
     scale_y_input: f64,
     drag_state: Option<DragState>,
     editing_text: Option<TextEditSession>,
+
+    selected_table_cell: Option<(usize, usize)>,
+    table_divider_drag: Option<TableDividerDrag>,
+    bezier_edit_mode: bool,
+    selected_bezier_point: Option<(usize, usize)>,
+    bezier_drag_state: Option<BezierDragState>,
 
     search_open: bool,
     search_show_replace: bool,
@@ -190,6 +303,11 @@ impl Default for EditPdfApp {
             scale_y_input: 1.0,
             drag_state: None,
             editing_text: None,
+            selected_table_cell: None,
+            table_divider_drag: None,
+            bezier_edit_mode: false,
+            selected_bezier_point: None,
+            bezier_drag_state: None,
             search_open: false,
             search_show_replace: false,
             search_query: String::new(),
@@ -290,6 +408,11 @@ impl EditPdfApp {
         self.live_overlay_version = self.live_overlay_version.wrapping_add(1);
         self.drag_state = None;
         self.editing_text = None;
+        self.selected_table_cell = None;
+        self.table_divider_drag = None;
+        self.bezier_edit_mode = false;
+        self.selected_bezier_point = None;
+        self.bezier_drag_state = None;
         self.search_matches.clear();
         self.search_active_index = 0;
         self.pending_save_path = None;
@@ -346,11 +469,28 @@ impl EditPdfApp {
         self.request_active_page_render();
     }
 
+    fn clear_sub_selection(&mut self) {
+        self.selected_table_cell = None;
+        self.table_divider_drag = None;
+        self.bezier_edit_mode = false;
+        self.selected_bezier_point = None;
+        self.bezier_drag_state = None;
+    }
+
+    fn set_selected_node(&mut self, node_id: Option<NodeId>) {
+        if self.selected_node != node_id {
+            self.selected_node = node_id;
+            self.clear_sub_selection();
+            self.invalidate_live_overlay();
+        }
+    }
+
     fn sync_page_and_selection_bounds(&mut self) {
         let Some(doc) = self.document.as_ref() else {
             self.total_pages = 0;
             self.current_page = 0;
             self.selected_node = None;
+            self.clear_sub_selection();
             return;
         };
 
@@ -358,17 +498,47 @@ impl EditPdfApp {
         if self.total_pages == 0 {
             self.current_page = 0;
             self.selected_node = None;
+            self.clear_sub_selection();
             return;
         }
         self.current_page = self.current_page.clamp(1, self.total_pages);
 
-        if let Some(node_id) = self.selected_node {
-            let exists = doc
-                .pages
-                .get(self.current_page - 1)
-                .is_some_and(|p| p.node(node_id).is_some());
-            if !exists {
-                self.selected_node = None;
+        let selected_scene_node = self
+            .selected_node
+            .and_then(|id| doc.pages.get(self.current_page - 1)?.node(id));
+
+        let mut should_clear_sub_selection = false;
+        if self.selected_node.is_some() && selected_scene_node.is_none() {
+            self.selected_node = None;
+            should_clear_sub_selection = true;
+        } else if let Some(node) = selected_scene_node {
+            match node {
+                SceneNode::Table(tbl) => {
+                    self.bezier_edit_mode = false;
+                    self.selected_bezier_point = None;
+                    self.bezier_drag_state = None;
+                    if let Some((r, c)) = self.selected_table_cell
+                        && (r >= tbl.row_count() || c >= tbl.col_count())
+                    {
+                        self.selected_table_cell = None;
+                    }
+                }
+                SceneNode::VectorPath(vp) => {
+                    self.selected_table_cell = None;
+                    self.table_divider_drag = None;
+                    if let Some((sp_idx, pt_idx)) = self.selected_bezier_point {
+                        let valid = vp
+                            .subpaths
+                            .get(sp_idx)
+                            .is_some_and(|sp| pt_idx < sp.points.len());
+                        if !valid {
+                            self.selected_bezier_point = None;
+                        }
+                    }
+                }
+                _ => {
+                    should_clear_sub_selection = true;
+                }
             }
         }
 
@@ -376,10 +546,20 @@ impl EditPdfApp {
             let exists = doc
                 .page(session.page_id)
                 .and_then(|p| p.node(session.node_id))
-                .is_some_and(|n| matches!(n, SceneNode::TextBlock(_)));
+                .is_some_and(|n| match (n, session.table_cell) {
+                    (SceneNode::TextBlock(_), None) => true,
+                    (SceneNode::Table(tbl), Some((r, c))) => {
+                        tbl.cells.get(r).and_then(|row| row.get(c)).is_some()
+                    }
+                    _ => false,
+                });
             if !exists {
                 self.editing_text = None;
             }
+        }
+
+        if should_clear_sub_selection {
+            self.clear_sub_selection();
         }
     }
 
@@ -422,6 +602,8 @@ impl EditPdfApp {
         match doc.undo() {
             Ok(()) => {
                 self.drag_state = None;
+                self.table_divider_drag = None;
+                self.bezier_drag_state = None;
                 self.editing_text = None;
                 self.sync_page_and_selection_bounds();
                 self.refresh_all_render_caches();
@@ -444,6 +626,8 @@ impl EditPdfApp {
         match doc.redo() {
             Ok(()) => {
                 self.drag_state = None;
+                self.table_divider_drag = None;
+                self.bezier_drag_state = None;
                 self.editing_text = None;
                 self.sync_page_and_selection_bounds();
                 self.refresh_all_render_caches();
@@ -716,7 +900,160 @@ impl EditPdfApp {
             false,
             Some("Forma vettoriale inserita"),
         ) {
-            self.selected_node = Some(node_id);
+            self.set_selected_node(Some(node_id));
+        }
+    }
+
+    fn insert_table_node(&mut self) {
+        let Some(page_index) = self.active_page_index() else {
+            return;
+        };
+        self.ensure_scene_graph_extracted(page_index);
+
+        let Some(doc) = self.document.as_ref() else {
+            return;
+        };
+        let Some(page_id) = doc.pages.get(page_index).map(|p| p.id) else {
+            return;
+        };
+
+        let col_widths = vec![120.0, 120.0, 120.0];
+        let row_heights = vec![36.0, 36.0, 36.0];
+        let x0 = 72.0;
+        let y0 = 260.0;
+        let borders = CellBorders::all(BorderStyle::default());
+
+        let mut cells = Vec::with_capacity(row_heights.len());
+        for (r, &rh) in row_heights.iter().enumerate() {
+            let mut row = Vec::with_capacity(col_widths.len());
+            for (c, &cw) in col_widths.iter().enumerate() {
+                let text = if r == 0 {
+                    format!("Intestazione {}", c + 1)
+                } else {
+                    format!("R{r}C{}", c + 1)
+                };
+                let fill = if r == 0 {
+                    Some(Color::rgba(226, 232, 240, 255))
+                } else {
+                    None
+                };
+                let bold = r == 0;
+                row.push(TableCell {
+                    content: TextBlockNode {
+                        id: NodeId(0),
+                        origin: None,
+                        dirty: true,
+                        bounds: Rect::new(0.0, 0.0, cw, rh),
+                        transform: Affine::IDENTITY,
+                        paragraphs: vec![Paragraph {
+                            runs: vec![TextRun {
+                                text,
+                                style: TextStyle {
+                                    font_size: 11.0,
+                                    bold,
+                                    color: Color::BLACK,
+                                    ..TextStyle::default()
+                                },
+                            }],
+                            ..Paragraph::default()
+                        }],
+                        reflow_mode: ReflowMode::AutoWrap,
+                    },
+                    rowspan: 1,
+                    colspan: 1,
+                    borders: borders.clone(),
+                    fill,
+                    padding: CellPadding::default(),
+                });
+            }
+            cells.push(row);
+        }
+
+        let node_id = doc.next_node_id();
+        let node = SceneNode::Table(TableNode {
+            id: node_id,
+            origins: Vec::new(),
+            dirty: true,
+            bounds: Rect::new(x0, y0, x0 + 360.0, y0 + 108.0),
+            col_widths,
+            row_heights,
+            cells,
+        });
+
+        if self.execute_command(
+            Box::new(AddNodeCommand::new(page_id, node)),
+            false,
+            Some("Tabella 3×3 inserita"),
+        ) {
+            self.set_selected_node(Some(node_id));
+            self.selected_table_cell = Some((0, 0));
+            self.active_tab = RibbonTab::Table;
+        }
+    }
+
+    fn insert_bezier_node(&mut self) {
+        let Some(page_index) = self.active_page_index() else {
+            return;
+        };
+        self.ensure_scene_graph_extracted(page_index);
+
+        let Some(doc) = self.document.as_ref() else {
+            return;
+        };
+        let Some(page_id) = doc.pages.get(page_index).map(|p| p.id) else {
+            return;
+        };
+
+        let node_id = doc.next_node_id();
+        let smooth_blob = EditableSubpath {
+            points: vec![
+                AnchorPoint::smooth(
+                    Point::new(160.0, 120.0),
+                    Some(Point::new(115.0, 120.0)),
+                    Some(Point::new(205.0, 120.0)),
+                ),
+                AnchorPoint::smooth(
+                    Point::new(240.0, 180.0),
+                    Some(Point::new(240.0, 145.0)),
+                    Some(Point::new(240.0, 215.0)),
+                ),
+                AnchorPoint::smooth(
+                    Point::new(160.0, 240.0),
+                    Some(Point::new(205.0, 240.0)),
+                    Some(Point::new(115.0, 240.0)),
+                ),
+                AnchorPoint::smooth(
+                    Point::new(80.0, 180.0),
+                    Some(Point::new(80.0, 215.0)),
+                    Some(Point::new(80.0, 145.0)),
+                ),
+            ],
+            closed: true,
+        };
+        let node = SceneNode::VectorPath(VectorPathNode {
+            id: node_id,
+            origin: None,
+            dirty: true,
+            subpaths: vec![smooth_blob],
+            fill: Some(Paint::Solid(Color::rgba(234, 88, 12, 70))),
+            stroke: Some(StrokeStyle {
+                paint: Paint::Solid(Color::rgb(194, 65, 12)),
+                width: 2.0,
+                ..StrokeStyle::default()
+            }),
+            transform: Affine::IDENTITY,
+            clip_path: None,
+        });
+
+        if self.execute_command(
+            Box::new(AddNodeCommand::new(page_id, node)),
+            false,
+            Some("Curva Bézier inserita"),
+        ) {
+            self.set_selected_node(Some(node_id));
+            self.bezier_edit_mode = true;
+            self.selected_bezier_point = Some((0, 0));
+            self.active_tab = RibbonTab::Vector;
         }
     }
 
@@ -869,6 +1206,7 @@ impl EditPdfApp {
             Some("Oggetto eliminato"),
         ) {
             self.selected_node = None;
+            self.clear_sub_selection();
             self.drag_state = None;
             if self
                 .editing_text
@@ -894,11 +1232,45 @@ impl EditPdfApp {
             return;
         };
 
-        self.selected_node = Some(node_id);
+        self.set_selected_node(Some(node_id));
         self.drag_state = None;
         self.editing_text = Some(TextEditSession {
             page_id,
             node_id,
+            table_cell: None,
+            buffer: text.clone(),
+            original_text: text,
+            request_focus: true,
+        });
+        self.invalidate_live_overlay();
+    }
+
+    fn begin_table_cell_edit(&mut self, page_id: PageId, node_id: NodeId, row: usize, col: usize) {
+        let Some(text) = self
+            .document
+            .as_ref()
+            .and_then(|d| d.page(page_id))
+            .and_then(|p| p.node(node_id))
+            .and_then(|n| match n {
+                SceneNode::Table(tbl) => tbl
+                    .cells
+                    .get(row)
+                    .and_then(|r| r.get(col))
+                    .map(|cell| text_block_plain_text(&cell.content)),
+                _ => None,
+            })
+        else {
+            return;
+        };
+
+        self.set_selected_node(Some(node_id));
+        self.selected_table_cell = Some((row, col));
+        self.drag_state = None;
+        self.table_divider_drag = None;
+        self.editing_text = Some(TextEditSession {
+            page_id,
+            node_id,
+            table_cell: Some((row, col)),
             buffer: text.clone(),
             original_text: text,
             request_focus: true,
@@ -911,6 +1283,39 @@ impl EditPdfApp {
             return;
         };
         if session.buffer == session.original_text {
+            return;
+        }
+
+        if let Some((row, col)) = session.table_cell {
+            let Some(existing) = self
+                .document
+                .as_ref()
+                .and_then(|d| d.page(session.page_id))
+                .and_then(|p| p.node(session.node_id))
+                .and_then(|n| match n {
+                    SceneNode::Table(tbl) => tbl
+                        .cells
+                        .get(row)
+                        .and_then(|r| r.get(col))
+                        .map(|c| c.content.paragraphs.clone()),
+                    _ => None,
+                })
+            else {
+                return;
+            };
+
+            let new_paragraphs = rebuild_paragraphs_from_buffer(&existing, &session.buffer);
+            self.execute_command(
+                Box::new(EditTableCellCommand::new(
+                    session.page_id,
+                    session.node_id,
+                    row,
+                    col,
+                    new_paragraphs,
+                )),
+                false,
+                Some("Cella modificata"),
+            );
             return;
         }
 
@@ -941,6 +1346,122 @@ impl EditPdfApp {
         {
             self.run_search();
         }
+    }
+
+    fn bezier_insert_point(&mut self, page_id: PageId, node_id: NodeId) {
+        let Some((sp_idx, insert_idx, new_pt)) = self
+            .document
+            .as_ref()
+            .and_then(|d| d.page(page_id))
+            .and_then(|p| p.node(node_id))
+            .and_then(|n| match n {
+                SceneNode::VectorPath(vp) => {
+                    let (sp_idx, pt_idx) = self.selected_bezier_point.unwrap_or((0, 0));
+                    let sp = vp.subpaths.get(sp_idx)?;
+                    let len = sp.points.len();
+                    if len < 2 {
+                        return None;
+                    }
+                    let pt_idx = pt_idx.min(len - 1);
+                    let (a_idx, b_idx, insert_idx) = if !sp.closed && pt_idx + 1 >= len {
+                        (len - 2, len - 1, len - 1)
+                    } else {
+                        (pt_idx, (pt_idx + 1) % len, pt_idx + 1)
+                    };
+                    let a = sp.points[a_idx];
+                    let b = sp.points[b_idx];
+                    let mid = bezier_segment_midpoint(a, b);
+                    let new_pt = if a.handle_out.is_some() || b.handle_in.is_some() {
+                        AnchorPoint::smooth(mid, None, None)
+                    } else {
+                        AnchorPoint::corner(mid)
+                    };
+                    Some((sp_idx, insert_idx, new_pt))
+                }
+                _ => None,
+            })
+        else {
+            return;
+        };
+
+        if self.execute_command(
+            Box::new(InsertBezierPointCommand::new(
+                page_id, node_id, sp_idx, insert_idx, new_pt,
+            )),
+            false,
+            Some("Punto Bézier inserito"),
+        ) {
+            self.selected_bezier_point = Some((sp_idx, insert_idx));
+        }
+    }
+
+    fn bezier_delete_point(&mut self, page_id: PageId, node_id: NodeId) {
+        let Some((sp_idx, pt_idx)) = self.selected_bezier_point else {
+            self.status_message = String::from("Seleziona prima un punto Bézier");
+            return;
+        };
+
+        if self.execute_command(
+            Box::new(DeleteBezierPointCommand::new(
+                page_id, node_id, sp_idx, pt_idx,
+            )),
+            false,
+            Some("Punto Bézier eliminato"),
+        ) {
+            let new_len = self
+                .document
+                .as_ref()
+                .and_then(|d| d.page(page_id))
+                .and_then(|p| p.node(node_id))
+                .and_then(|n| match n {
+                    SceneNode::VectorPath(vp) => vp.subpaths.get(sp_idx).map(|s| s.points.len()),
+                    _ => None,
+                })
+                .unwrap_or(0);
+            self.selected_bezier_point = if new_len == 0 {
+                None
+            } else {
+                Some((sp_idx, pt_idx.min(new_len - 1)))
+            };
+        }
+    }
+
+    fn bezier_toggle_smooth(&mut self, page_id: PageId, node_id: NodeId) {
+        let Some((sp_idx, pt_idx)) = self.selected_bezier_point else {
+            self.status_message = String::from("Seleziona prima un punto Bézier");
+            return;
+        };
+        let Some(mut pt) = self
+            .document
+            .as_ref()
+            .and_then(|d| d.page(page_id))
+            .and_then(|p| p.node(node_id))
+            .and_then(|n| match n {
+                SceneNode::VectorPath(vp) => vp.subpaths.get(sp_idx)?.points.get(pt_idx).copied(),
+                _ => None,
+            })
+        else {
+            return;
+        };
+
+        pt.smooth = !pt.smooth;
+        if pt.smooth && pt.handle_in.is_none() && pt.handle_out.is_none() {
+            pt.handle_in = Some(Point::new(pt.pos.x - 20.0, pt.pos.y));
+            pt.handle_out = Some(Point::new(pt.pos.x + 20.0, pt.pos.y));
+        }
+
+        let msg = if pt.smooth {
+            "Nodo impostato su Morbido (Smooth)"
+        } else {
+            "Nodo impostato su Angolo (Corner)"
+        };
+        self.execute_command(
+            Box::new(EditBezierPointCommand::new(
+                page_id, node_id, sp_idx, pt_idx, pt,
+            )),
+            false,
+            Some(msg),
+        );
     }
 
     fn cancel_text_edit(&mut self) {
@@ -1356,6 +1877,7 @@ impl EditPdfApp {
             }
         } else {
             self.selected_node = None;
+            self.clear_sub_selection();
             self.invalidate_live_overlay();
         }
     }
@@ -1370,6 +1892,7 @@ impl EditPdfApp {
         }
         self.current_page = clamped;
         self.selected_node = None;
+        self.clear_sub_selection();
         self.drag_state = None;
         self.editing_text = None;
         self.invalidate_live_overlay();
@@ -1551,17 +2074,74 @@ impl EditPdfApp {
         let mut do_insert_blank_page = false;
         let mut do_insert_text = false;
         let mut do_insert_shape = false;
+        let mut do_insert_table = false;
+        let mut do_insert_bezier = false;
         let mut do_insert_image = false;
         let mut zoom_delta: Option<f32> = None;
         let mut zoom_exact: Option<f32> = None;
         let mut do_toggle_inspector = false;
         let mut pending_style: Option<(PageId, NodeId, TextStyle, Option<TextAlign>)> = None;
+        let mut pending_ribbon_action: Option<InspectorAction> = None;
         let mut do_run_search = false;
         let mut do_nav_match: Option<usize> = None;
         let mut do_replace_one = false;
         let mut do_replace_all = false;
 
         let text_style_target = self.active_text_style_and_target();
+        let active_page_id_and_node: Option<(PageId, NodeId)> =
+            self.active_page_index().and_then(|idx| {
+                let page_id = self.document.as_ref()?.pages.get(idx)?.id;
+                let node_id = self.selected_node?;
+                Some((page_id, node_id))
+            });
+        type SelectedTableInfo = (
+            PageId,
+            NodeId,
+            usize,
+            usize,
+            Option<(usize, usize)>,
+            Option<Color>,
+            CellBorders,
+        );
+        type SelectedVectorInfo = (PageId, NodeId, Option<Paint>, Option<StrokeStyle>, bool);
+        let selected_table_info: Option<SelectedTableInfo> =
+            active_page_id_and_node.and_then(|(page_id, node_id)| {
+                let node = self.document.as_ref()?.page(page_id)?.node(node_id)?;
+                let SceneNode::Table(tbl) = node else {
+                    return None;
+                };
+                let cell_coords = self.selected_table_cell.filter(|&(r, c)| {
+                    r < tbl.cells.len() && tbl.cells.get(r).is_some_and(|row| c < row.len())
+                });
+                let (cell_fill, cell_borders) = cell_coords
+                    .and_then(|(r, c)| tbl.cells.get(r)?.get(c))
+                    .map(|cell| (cell.fill, cell.borders.clone()))
+                    .unwrap_or_else(|| (None, CellBorders::all(BorderStyle::default())));
+                Some((
+                    page_id,
+                    node_id,
+                    tbl.row_count(),
+                    tbl.col_count(),
+                    cell_coords,
+                    cell_fill,
+                    cell_borders,
+                ))
+            });
+        let selected_vector_info: Option<SelectedVectorInfo> =
+            active_page_id_and_node.and_then(|(page_id, node_id)| {
+                let node = self.document.as_ref()?.page(page_id)?.node(node_id)?;
+                let SceneNode::VectorPath(vp) = node else {
+                    return None;
+                };
+                let has_selected_pt = self.selected_bezier_point.is_some();
+                Some((
+                    page_id,
+                    node_id,
+                    vp.fill,
+                    vp.stroke.clone(),
+                    has_selected_pt,
+                ))
+            });
 
         egui::Panel::top("top_ribbon_panel").show(ui, |ui| {
             ui.add_space(4.0);
@@ -1782,6 +2362,18 @@ impl EditPdfApp {
                             do_insert_shape = true;
                         }
                         if ui
+                            .add_enabled(has_file, egui::Button::new("+ Tabella"))
+                            .clicked()
+                        {
+                            do_insert_table = true;
+                        }
+                        if ui
+                            .add_enabled(has_file, egui::Button::new("+ Bézier"))
+                            .clicked()
+                        {
+                            do_insert_bezier = true;
+                        }
+                        if ui
                             .add_enabled(has_file, egui::Button::new("+ Immagine"))
                             .clicked()
                         {
@@ -1801,13 +2393,234 @@ impl EditPdfApp {
                         }
                     }
                     RibbonTab::Table => {
-                        let _ = ui.button("+ Riga");
-                        let _ = ui.button("+ Colonna");
-                        ui.label("Bordi & Padding celle");
+                        if let Some((
+                            page_id,
+                            node_id,
+                            row_count,
+                            col_count,
+                            cell_coords,
+                            cell_fill,
+                            cell_borders,
+                        )) = selected_table_info.as_ref()
+                        {
+                            let target_row = cell_coords.map_or(*row_count, |(r, _)| r + 1);
+                            let delete_row =
+                                cell_coords.map_or(row_count.saturating_sub(1), |(r, _)| r);
+                            let target_col = cell_coords.map_or(*col_count, |(_, c)| c + 1);
+                            let delete_col =
+                                cell_coords.map_or(col_count.saturating_sub(1), |(_, c)| c);
+
+                            if ui.button("+ Riga").clicked() {
+                                pending_ribbon_action = Some(InspectorAction::TableInsertRow {
+                                    page_id: *page_id,
+                                    node_id: *node_id,
+                                    row_index: target_row.min(*row_count),
+                                    height: 36.0,
+                                });
+                            }
+                            if ui
+                                .add_enabled(*row_count > 1, egui::Button::new("- Riga"))
+                                .clicked()
+                            {
+                                pending_ribbon_action = Some(InspectorAction::TableDeleteRow {
+                                    page_id: *page_id,
+                                    node_id: *node_id,
+                                    row_index: delete_row.min(row_count.saturating_sub(1)),
+                                });
+                            }
+                            if ui.button("+ Colonna").clicked() {
+                                pending_ribbon_action = Some(InspectorAction::TableInsertCol {
+                                    page_id: *page_id,
+                                    node_id: *node_id,
+                                    col_index: target_col.min(*col_count),
+                                    width: 120.0,
+                                });
+                            }
+                            if ui
+                                .add_enabled(*col_count > 1, egui::Button::new("- Colonna"))
+                                .clicked()
+                            {
+                                pending_ribbon_action = Some(InspectorAction::TableDeleteCol {
+                                    page_id: *page_id,
+                                    node_id: *node_id,
+                                    col_index: delete_col.min(col_count.saturating_sub(1)),
+                                });
+                            }
+
+                            ui.separator();
+
+                            if let Some((row, col)) = *cell_coords {
+                                ui.label(format!("Cella R{}C{}", row + 1, col + 1));
+                                if ui.button("Modifica cella").clicked() {
+                                    pending_ribbon_action =
+                                        Some(InspectorAction::StartEditTableCell(
+                                            *page_id, *node_id, row, col,
+                                        ));
+                                }
+                                let mut has_fill = cell_fill.is_some();
+                                let mut fill_color =
+                                    cell_fill.unwrap_or(Color::rgba(241, 245, 249, 255));
+                                let mut border_width = cell_borders
+                                    .top
+                                    .as_ref()
+                                    .or(cell_borders.left.as_ref())
+                                    .or(cell_borders.right.as_ref())
+                                    .or(cell_borders.bottom.as_ref())
+                                    .map_or(0.0, |b| b.width);
+                                let border_color =
+                                    cell_borders.top.as_ref().map_or(Color::BLACK, |b| b.color);
+                                let mut style_changed = false;
+
+                                if ui.checkbox(&mut has_fill, "Sfondo").changed() {
+                                    style_changed = true;
+                                }
+                                if has_fill {
+                                    let mut rgba = color_to_egui(fill_color);
+                                    if ui.color_edit_button_srgba(&mut rgba).changed() {
+                                        fill_color = egui_to_color(rgba);
+                                        style_changed = true;
+                                    }
+                                }
+                                ui.label("Bordo");
+                                if ui
+                                    .add(
+                                        egui::DragValue::new(&mut border_width)
+                                            .speed(0.2)
+                                            .range(0.0..=10.0)
+                                            .suffix(" pt"),
+                                    )
+                                    .changed()
+                                {
+                                    style_changed = true;
+                                }
+                                if style_changed {
+                                    let new_borders = if border_width <= 0.05 {
+                                        CellBorders::default()
+                                    } else {
+                                        CellBorders::all(BorderStyle {
+                                            width: border_width,
+                                            color: border_color,
+                                        })
+                                    };
+                                    pending_ribbon_action = Some(InspectorAction::StyleTableCell {
+                                        page_id: *page_id,
+                                        node_id: *node_id,
+                                        row,
+                                        col,
+                                        fill: has_fill.then_some(fill_color),
+                                        borders: new_borders,
+                                    });
+                                }
+                            } else {
+                                ui.weak("Clicca una cella per modificarne stile");
+                            }
+                        } else {
+                            ui.weak("Seleziona una tabella sul foglio");
+                        }
                     }
                     RibbonTab::Vector => {
-                        let _ = ui.button("Modifica Nodi Bézier");
-                        let _ = ui.button("Traccia / Riempimento");
+                        if let Some((page_id, node_id, fill, stroke, has_pt)) =
+                            selected_vector_info.as_ref()
+                        {
+                            if ui
+                                .add(
+                                    egui::Button::new("Modifica Nodi Bézier")
+                                        .selected(self.bezier_edit_mode),
+                                )
+                                .clicked()
+                            {
+                                pending_ribbon_action = Some(InspectorAction::ToggleBezierEdit);
+                            }
+                            if ui
+                                .add_enabled(self.bezier_edit_mode, egui::Button::new("+ Punto"))
+                                .clicked()
+                            {
+                                pending_ribbon_action = Some(InspectorAction::BezierInsertPoint {
+                                    page_id: *page_id,
+                                    node_id: *node_id,
+                                });
+                            }
+                            if ui
+                                .add_enabled(
+                                    self.bezier_edit_mode && *has_pt,
+                                    egui::Button::new("- Punto"),
+                                )
+                                .clicked()
+                            {
+                                pending_ribbon_action = Some(InspectorAction::BezierDeletePoint {
+                                    page_id: *page_id,
+                                    node_id: *node_id,
+                                });
+                            }
+                            if ui
+                                .add_enabled(
+                                    self.bezier_edit_mode && *has_pt,
+                                    egui::Button::new("Morbido / Angolo"),
+                                )
+                                .clicked()
+                            {
+                                pending_ribbon_action = Some(InspectorAction::BezierToggleSmooth {
+                                    page_id: *page_id,
+                                    node_id: *node_id,
+                                });
+                            }
+
+                            ui.separator();
+
+                            let mut has_fill = fill.is_some();
+                            let mut fill_color = match fill {
+                                Some(Paint::Solid(c)) => *c,
+                                None => Color::rgba(59, 130, 246, 85),
+                            };
+                            let mut has_stroke = stroke.is_some();
+                            let mut stroke_style = stroke.clone().unwrap_or_default();
+                            let Paint::Solid(mut stroke_color) = stroke_style.paint;
+                            let mut style_changed = false;
+
+                            if ui.checkbox(&mut has_fill, "Riempimento").changed() {
+                                style_changed = true;
+                            }
+                            if has_fill {
+                                let mut rgba = color_to_egui(fill_color);
+                                if ui.color_edit_button_srgba(&mut rgba).changed() {
+                                    fill_color = egui_to_color(rgba);
+                                    style_changed = true;
+                                }
+                            }
+                            ui.separator();
+                            if ui.checkbox(&mut has_stroke, "Traccia").changed() {
+                                style_changed = true;
+                            }
+                            if has_stroke {
+                                let mut rgba = color_to_egui(stroke_color);
+                                if ui.color_edit_button_srgba(&mut rgba).changed() {
+                                    stroke_color = egui_to_color(rgba);
+                                    stroke_style.paint = Paint::Solid(stroke_color);
+                                    style_changed = true;
+                                }
+                                if ui
+                                    .add(
+                                        egui::DragValue::new(&mut stroke_style.width)
+                                            .speed(0.2)
+                                            .range(0.5..=24.0)
+                                            .suffix(" pt"),
+                                    )
+                                    .changed()
+                                {
+                                    style_changed = true;
+                                }
+                            }
+                            if style_changed {
+                                pending_ribbon_action = Some(InspectorAction::StyleVector {
+                                    page_id: *page_id,
+                                    node_id: *node_id,
+                                    fill: has_fill.then_some(Paint::Solid(fill_color)),
+                                    stroke: has_stroke.then_some(stroke_style),
+                                });
+                            }
+                        } else {
+                            ui.weak("Seleziona una forma o curva Bézier");
+                        }
                     }
                     RibbonTab::View => {
                         if ui.button("100%").clicked() {
@@ -1952,6 +2765,12 @@ impl EditPdfApp {
         if do_insert_shape {
             self.insert_shape_node();
         }
+        if do_insert_table {
+            self.insert_table_node();
+        }
+        if do_insert_bezier {
+            self.insert_bezier_node();
+        }
         if do_insert_image {
             self.insert_image_dialog();
         }
@@ -1970,6 +2789,9 @@ impl EditPdfApp {
                 false,
                 Some("Stile testo aggiornato"),
             );
+        }
+        if let Some(act) = pending_ribbon_action {
+            self.apply_inspector_action(act);
         }
         if do_run_search {
             self.run_search();
@@ -2368,6 +3190,298 @@ impl EditPdfApp {
                         });
                     }
 
+                    if let (SceneNode::Table(tbl), Some(page)) = (node, active_page) {
+                        ui.add_space(6.0);
+                        ui.separator();
+                        ui.strong("Azioni tabella");
+                        ui.add_space(4.0);
+
+                        let row_count = tbl.row_count();
+                        let col_count = tbl.col_count();
+                        let cell_coords = self.selected_table_cell.filter(|&(r, c)| {
+                            r < tbl.cells.len() && tbl.cells.get(r).is_some_and(|row| c < row.len())
+                        });
+                        let target_row = cell_coords.map_or(row_count, |(r, _)| r + 1);
+                        let delete_row =
+                            cell_coords.map_or(row_count.saturating_sub(1), |(r, _)| r);
+                        let target_col = cell_coords.map_or(col_count, |(_, c)| c + 1);
+                        let delete_col =
+                            cell_coords.map_or(col_count.saturating_sub(1), |(_, c)| c);
+
+                        ui.horizontal(|ui| {
+                            if ui.button("+ Riga").clicked() {
+                                action = Some(InspectorAction::TableInsertRow {
+                                    page_id: page.id,
+                                    node_id: node.id(),
+                                    row_index: target_row.min(row_count),
+                                    height: 36.0,
+                                });
+                            }
+                            if ui
+                                .add_enabled(row_count > 1, egui::Button::new("- Riga"))
+                                .clicked()
+                            {
+                                action = Some(InspectorAction::TableDeleteRow {
+                                    page_id: page.id,
+                                    node_id: node.id(),
+                                    row_index: delete_row.min(row_count.saturating_sub(1)),
+                                });
+                            }
+                        });
+                        ui.horizontal(|ui| {
+                            if ui.button("+ Colonna").clicked() {
+                                action = Some(InspectorAction::TableInsertCol {
+                                    page_id: page.id,
+                                    node_id: node.id(),
+                                    col_index: target_col.min(col_count),
+                                    width: 120.0,
+                                });
+                            }
+                            if ui
+                                .add_enabled(col_count > 1, egui::Button::new("- Colonna"))
+                                .clicked()
+                            {
+                                action = Some(InspectorAction::TableDeleteCol {
+                                    page_id: page.id,
+                                    node_id: node.id(),
+                                    col_index: delete_col.min(col_count.saturating_sub(1)),
+                                });
+                            }
+                        });
+
+                        if let Some((row, col)) = cell_coords
+                            && let Some(cell) = tbl.cells.get(row).and_then(|r| r.get(col))
+                        {
+                            ui.add_space(4.0);
+                            ui.label(format!("Cella selezionata: R{}C{}", row + 1, col + 1));
+                            if ui.button("Modifica cella").clicked() {
+                                action = Some(InspectorAction::StartEditTableCell(
+                                    page.id,
+                                    node.id(),
+                                    row,
+                                    col,
+                                ));
+                            }
+                            let mut has_fill = cell.fill.is_some();
+                            let mut fill_color =
+                                cell.fill.unwrap_or(Color::rgba(241, 245, 249, 255));
+                            let mut border_width = cell
+                                .borders
+                                .top
+                                .as_ref()
+                                .or(cell.borders.left.as_ref())
+                                .or(cell.borders.right.as_ref())
+                                .or(cell.borders.bottom.as_ref())
+                                .map_or(0.0, |b| b.width);
+                            let border_color =
+                                cell.borders.top.as_ref().map_or(Color::BLACK, |b| b.color);
+                            let mut style_changed = false;
+
+                            ui.horizontal(|ui| {
+                                if ui.checkbox(&mut has_fill, "Sfondo").changed() {
+                                    style_changed = true;
+                                }
+                                if has_fill {
+                                    let mut rgba = color_to_egui(fill_color);
+                                    if ui.color_edit_button_srgba(&mut rgba).changed() {
+                                        fill_color = egui_to_color(rgba);
+                                        style_changed = true;
+                                    }
+                                }
+                            });
+                            ui.horizontal(|ui| {
+                                ui.label("Spessore bordo");
+                                if ui
+                                    .add(
+                                        egui::DragValue::new(&mut border_width)
+                                            .speed(0.2)
+                                            .range(0.0..=10.0)
+                                            .suffix(" pt"),
+                                    )
+                                    .changed()
+                                {
+                                    style_changed = true;
+                                }
+                            });
+                            if style_changed {
+                                let new_borders = if border_width <= 0.05 {
+                                    CellBorders::default()
+                                } else {
+                                    CellBorders::all(BorderStyle {
+                                        width: border_width,
+                                        color: border_color,
+                                    })
+                                };
+                                action = Some(InspectorAction::StyleTableCell {
+                                    page_id: page.id,
+                                    node_id: node.id(),
+                                    row,
+                                    col,
+                                    fill: has_fill.then_some(fill_color),
+                                    borders: new_borders,
+                                });
+                            }
+                        }
+                    }
+
+                    if let (SceneNode::VectorPath(vp), Some(page)) = (node, active_page) {
+                        ui.add_space(6.0);
+                        ui.separator();
+                        ui.strong("Vettore & Bézier");
+                        ui.add_space(4.0);
+
+                        if ui
+                            .add(
+                                egui::Button::new("Modifica Nodi Bézier")
+                                    .selected(self.bezier_edit_mode),
+                            )
+                            .clicked()
+                        {
+                            action = Some(InspectorAction::ToggleBezierEdit);
+                        }
+
+                        if self.bezier_edit_mode {
+                            let has_pt = self.selected_bezier_point.is_some();
+                            ui.horizontal(|ui| {
+                                if ui.button("+ Punto").clicked() {
+                                    action = Some(InspectorAction::BezierInsertPoint {
+                                        page_id: page.id,
+                                        node_id: node.id(),
+                                    });
+                                }
+                                if ui
+                                    .add_enabled(has_pt, egui::Button::new("- Punto"))
+                                    .clicked()
+                                {
+                                    action = Some(InspectorAction::BezierDeletePoint {
+                                        page_id: page.id,
+                                        node_id: node.id(),
+                                    });
+                                }
+                            });
+                            if ui
+                                .add_enabled(has_pt, egui::Button::new("Morbido / Angolo"))
+                                .clicked()
+                            {
+                                action = Some(InspectorAction::BezierToggleSmooth {
+                                    page_id: page.id,
+                                    node_id: node.id(),
+                                });
+                            }
+                        }
+
+                        let mut has_fill = vp.fill.is_some();
+                        let mut fill_color = match vp.fill {
+                            Some(Paint::Solid(c)) => c,
+                            None => Color::rgba(59, 130, 246, 85),
+                        };
+                        let mut has_stroke = vp.stroke.is_some();
+                        let mut stroke_style = vp.stroke.clone().unwrap_or_default();
+                        let Paint::Solid(mut stroke_color) = stroke_style.paint;
+                        let mut style_changed = false;
+
+                        ui.horizontal(|ui| {
+                            if ui.checkbox(&mut has_fill, "Riempimento").changed() {
+                                style_changed = true;
+                            }
+                            if has_fill {
+                                let mut rgba = color_to_egui(fill_color);
+                                if ui.color_edit_button_srgba(&mut rgba).changed() {
+                                    fill_color = egui_to_color(rgba);
+                                    style_changed = true;
+                                }
+                            }
+                        });
+                        ui.horizontal(|ui| {
+                            if ui.checkbox(&mut has_stroke, "Traccia").changed() {
+                                style_changed = true;
+                            }
+                            if has_stroke {
+                                let mut rgba = color_to_egui(stroke_color);
+                                if ui.color_edit_button_srgba(&mut rgba).changed() {
+                                    stroke_color = egui_to_color(rgba);
+                                    stroke_style.paint = Paint::Solid(stroke_color);
+                                    style_changed = true;
+                                }
+                                if ui
+                                    .add(
+                                        egui::DragValue::new(&mut stroke_style.width)
+                                            .speed(0.2)
+                                            .range(0.5..=24.0)
+                                            .suffix(" pt"),
+                                    )
+                                    .changed()
+                                {
+                                    style_changed = true;
+                                }
+                            }
+                        });
+                        if style_changed {
+                            action = Some(InspectorAction::StyleVector {
+                                page_id: page.id,
+                                node_id: node.id(),
+                                fill: has_fill.then_some(Paint::Solid(fill_color)),
+                                stroke: has_stroke.then_some(stroke_style),
+                            });
+                        }
+                    }
+
+                    if let Some(page) = active_page
+                        && let Some(z_idx) = page.node_index(node.id())
+                    {
+                        let len = page.nodes.len();
+                        ui.add_space(6.0);
+                        ui.separator();
+                        ui.horizontal(|ui| {
+                            ui.strong("Ordine Z:");
+                            ui.monospace(format!("{}/{}", z_idx + 1, len));
+                            if ui
+                                .add_enabled(z_idx + 1 < len, egui::Button::new("↑").small())
+                                .on_hover_text("Porta avanti")
+                                .clicked()
+                            {
+                                action = Some(InspectorAction::ReorderNode {
+                                    page_id: page.id,
+                                    node_id: node.id(),
+                                    new_index: z_idx + 1,
+                                });
+                            }
+                            if ui
+                                .add_enabled(z_idx > 0, egui::Button::new("↓").small())
+                                .on_hover_text("Porta indietro")
+                                .clicked()
+                            {
+                                action = Some(InspectorAction::ReorderNode {
+                                    page_id: page.id,
+                                    node_id: node.id(),
+                                    new_index: z_idx - 1,
+                                });
+                            }
+                            if ui
+                                .add_enabled(z_idx + 1 < len, egui::Button::new("⤒").small())
+                                .on_hover_text("In primo piano")
+                                .clicked()
+                            {
+                                action = Some(InspectorAction::ReorderNode {
+                                    page_id: page.id,
+                                    node_id: node.id(),
+                                    new_index: len - 1,
+                                });
+                            }
+                            if ui
+                                .add_enabled(z_idx > 0, egui::Button::new("⤓").small())
+                                .on_hover_text("In secondo piano")
+                                .clicked()
+                            {
+                                action = Some(InspectorAction::ReorderNode {
+                                    page_id: page.id,
+                                    node_id: node.id(),
+                                    new_index: 0,
+                                });
+                            }
+                        });
+                    }
+
                     ui.add_space(8.0);
                     ui.separator();
                     ui.strong("Dettagli");
@@ -2413,55 +3527,171 @@ impl EditPdfApp {
             });
 
         if let Some(act) = action {
-            match act {
-                InspectorAction::SelectNode(node_id) => {
-                    self.selected_node = Some(node_id);
-                    self.invalidate_live_overlay();
+            self.apply_inspector_action(act);
+        }
+    }
+
+    fn apply_inspector_action(&mut self, act: InspectorAction) {
+        match act {
+            InspectorAction::SelectNode(node_id) => {
+                self.set_selected_node(Some(node_id));
+            }
+            InspectorAction::StartEditText(page_id, node_id) => {
+                self.begin_text_edit(page_id, node_id);
+            }
+            InspectorAction::StartEditTableCell(page_id, node_id, row, col) => {
+                self.begin_table_cell_edit(page_id, node_id, row, col);
+            }
+            InspectorAction::ApplyScale { scale_x, scale_y } => {
+                if let (Some(page_index), Some(node_id)) =
+                    (self.active_page_index(), self.selected_node)
+                    && let Some(page_id) = self
+                        .document
+                        .as_ref()
+                        .and_then(|d| d.pages.get(page_index).map(|p| p.id))
+                {
+                    self.execute_command(
+                        Box::new(ResizeNodeCommand::new(page_id, node_id, scale_x, scale_y)),
+                        false,
+                        Some("Scala applicata"),
+                    );
                 }
-                InspectorAction::StartEditText(page_id, node_id) => {
-                    self.begin_text_edit(page_id, node_id);
+            }
+            InspectorAction::DeleteSelected => {
+                self.delete_selected_node();
+            }
+            InspectorAction::ReplaceSelectedImage => {
+                self.replace_selected_image_dialog();
+            }
+            InspectorAction::CropSelectedImage(clip_path) => {
+                if let (Some(page_index), Some(node_id)) =
+                    (self.active_page_index(), self.selected_node)
+                    && let Some(page_id) = self
+                        .document
+                        .as_ref()
+                        .and_then(|d| d.pages.get(page_index).map(|p| p.id))
+                {
+                    let msg = if clip_path.is_some() {
+                        "Ritaglio immagine applicato (10%)"
+                    } else {
+                        "Ritaglio immagine rimosso"
+                    };
+                    self.execute_command(
+                        Box::new(CropImageCommand::new(page_id, node_id, clip_path)),
+                        false,
+                        Some(msg),
+                    );
                 }
-                InspectorAction::ApplyScale { scale_x, scale_y } => {
-                    if let (Some(page_index), Some(node_id)) =
-                        (self.active_page_index(), self.selected_node)
-                        && let Some(page_id) = self
-                            .document
-                            .as_ref()
-                            .and_then(|d| d.pages.get(page_index).map(|p| p.id))
-                    {
-                        self.execute_command(
-                            Box::new(ResizeNodeCommand::new(page_id, node_id, scale_x, scale_y)),
-                            false,
-                            Some("Scala applicata"),
-                        );
-                    }
+            }
+            InspectorAction::ReorderNode {
+                page_id,
+                node_id,
+                new_index,
+            } => {
+                self.execute_command(
+                    Box::new(ReorderNodeZOrderCommand::new(page_id, node_id, new_index)),
+                    false,
+                    Some("Ordine Z aggiornato"),
+                );
+            }
+            InspectorAction::TableInsertRow {
+                page_id,
+                node_id,
+                row_index,
+                height,
+            } => {
+                self.execute_command(
+                    Box::new(InsertTableRowCommand::new(
+                        page_id, node_id, row_index, height,
+                    )),
+                    false,
+                    Some("Riga inserita"),
+                );
+            }
+            InspectorAction::TableDeleteRow {
+                page_id,
+                node_id,
+                row_index,
+            } => {
+                self.execute_command(
+                    Box::new(DeleteTableRowCommand::new(page_id, node_id, row_index)),
+                    false,
+                    Some("Riga eliminata"),
+                );
+            }
+            InspectorAction::TableInsertCol {
+                page_id,
+                node_id,
+                col_index,
+                width,
+            } => {
+                self.execute_command(
+                    Box::new(InsertTableColumnCommand::new(
+                        page_id, node_id, col_index, width,
+                    )),
+                    false,
+                    Some("Colonna inserita"),
+                );
+            }
+            InspectorAction::TableDeleteCol {
+                page_id,
+                node_id,
+                col_index,
+            } => {
+                self.execute_command(
+                    Box::new(DeleteTableColumnCommand::new(page_id, node_id, col_index)),
+                    false,
+                    Some("Colonna eliminata"),
+                );
+            }
+            InspectorAction::StyleTableCell {
+                page_id,
+                node_id,
+                row,
+                col,
+                fill,
+                borders,
+            } => {
+                self.execute_command(
+                    Box::new(StyleTableCellCommand::new(
+                        page_id, node_id, row, col, fill, borders,
+                    )),
+                    false,
+                    Some("Stile cella aggiornato"),
+                );
+            }
+            InspectorAction::ToggleBezierEdit => {
+                self.bezier_edit_mode = !self.bezier_edit_mode;
+                self.bezier_drag_state = None;
+                if self.bezier_edit_mode && self.selected_bezier_point.is_none() {
+                    self.selected_bezier_point = Some((0, 0));
                 }
-                InspectorAction::DeleteSelected => {
-                    self.delete_selected_node();
-                }
-                InspectorAction::ReplaceSelectedImage => {
-                    self.replace_selected_image_dialog();
-                }
-                InspectorAction::CropSelectedImage(clip_path) => {
-                    if let (Some(page_index), Some(node_id)) =
-                        (self.active_page_index(), self.selected_node)
-                        && let Some(page_id) = self
-                            .document
-                            .as_ref()
-                            .and_then(|d| d.pages.get(page_index).map(|p| p.id))
-                    {
-                        let msg = if clip_path.is_some() {
-                            "Ritaglio immagine applicato (10%)"
-                        } else {
-                            "Ritaglio immagine rimosso"
-                        };
-                        self.execute_command(
-                            Box::new(CropImageCommand::new(page_id, node_id, clip_path)),
-                            false,
-                            Some(msg),
-                        );
-                    }
-                }
+                self.status_message = if self.bezier_edit_mode {
+                    String::from("Modalità modifica nodi Bézier attiva")
+                } else {
+                    String::from("Modalità modifica nodi Bézier disattivata")
+                };
+            }
+            InspectorAction::BezierInsertPoint { page_id, node_id } => {
+                self.bezier_insert_point(page_id, node_id);
+            }
+            InspectorAction::BezierDeletePoint { page_id, node_id } => {
+                self.bezier_delete_point(page_id, node_id);
+            }
+            InspectorAction::BezierToggleSmooth { page_id, node_id } => {
+                self.bezier_toggle_smooth(page_id, node_id);
+            }
+            InspectorAction::StyleVector {
+                page_id,
+                node_id,
+                fill,
+                stroke,
+            } => {
+                self.execute_command(
+                    Box::new(StyleVectorCommand::new(page_id, node_id, fill, stroke)),
+                    false,
+                    Some("Stile vettore aggiornato"),
+                );
             }
         }
     }
@@ -2470,8 +3700,15 @@ impl EditPdfApp {
         let ctx = ui.ctx().clone();
         let mut pending_extract_page: Option<usize> = None;
         let mut new_selected_node: Option<Option<NodeId>> = None;
+        let mut new_selected_table_cell: Option<Option<(usize, usize)>> = None;
+        let mut new_selected_bezier_point: Option<Option<(usize, usize)>> = None;
+        let mut pending_toggle_bezier = false;
         let mut pending_move: Option<(PageId, NodeId, f64, f64)> = None;
+        let mut pending_col_resize: Option<(PageId, NodeId, usize, f64)> = None;
+        let mut pending_row_resize: Option<(PageId, NodeId, usize, f64)> = None;
+        let mut pending_bezier_edit: Option<(PageId, NodeId, usize, usize, AnchorPoint)> = None;
         let mut pending_start_edit: Option<(PageId, NodeId)> = None;
+        let mut pending_start_table_edit: Option<(PageId, NodeId, usize, usize)> = None;
         let mut pending_editor_area: Option<(egui::Rect, f32)> = None;
 
         egui::CentralPanel::default().show(ui, |ui| {
@@ -2669,6 +3906,168 @@ impl EditPdfApp {
                         );
                     }
 
+                    // Selected TableNode interactive grid dividers & cell highlight.
+                    if let Some(selected_id) = self.selected_node
+                        && let Some(SceneNode::Table(tbl)) = page.node(selected_id)
+                    {
+                        let col_xs = table_col_x_offsets(tbl);
+                        let row_ys = table_row_y_offsets(tbl);
+                        let table_screen_rect =
+                            page_rect_to_screen(tbl.bounds, media_box, page_rect);
+
+                        if let Some((r, c)) = self.selected_table_cell
+                            && r < tbl.row_count()
+                            && c < tbl.col_count()
+                        {
+                            let cell_rect =
+                                Rect::new(col_xs[c], row_ys[r], col_xs[c + 1], row_ys[r + 1]);
+                            let cell_screen = page_rect_to_screen(cell_rect, media_box, page_rect);
+                            painter.rect_filled(
+                                cell_screen,
+                                0.0,
+                                egui::Color32::from_rgba_unmultiplied(147, 51, 234, 38),
+                            );
+                            painter.rect_stroke(
+                                cell_screen,
+                                0.0,
+                                egui::Stroke::new(2.0, egui::Color32::from_rgb(147, 51, 234)),
+                                egui::StrokeKind::Inside,
+                            );
+                        }
+
+                        // Subtle divider lines and resize handles.
+                        let div_color = egui::Color32::from_rgba_unmultiplied(147, 51, 234, 150);
+                        for &x_pt in col_xs.iter().skip(1) {
+                            let sx = page_point_to_screen(
+                                Point::new(x_pt, tbl.bounds.y0),
+                                media_box,
+                                page_rect,
+                            )
+                            .x;
+                            painter.line_segment(
+                                [
+                                    egui::pos2(sx, table_screen_rect.top()),
+                                    egui::pos2(sx, table_screen_rect.bottom()),
+                                ],
+                                egui::Stroke::new(1.2, div_color),
+                            );
+                            let handle_center = egui::pos2(sx, table_screen_rect.center().y);
+                            painter.rect_filled(
+                                egui::Rect::from_center_size(handle_center, egui::vec2(5.0, 14.0)),
+                                1.5,
+                                egui::Color32::from_rgb(147, 51, 234),
+                            );
+                        }
+                        for &y_pt in row_ys.iter().skip(1) {
+                            let sy = page_point_to_screen(
+                                Point::new(tbl.bounds.x0, y_pt),
+                                media_box,
+                                page_rect,
+                            )
+                            .y;
+                            painter.line_segment(
+                                [
+                                    egui::pos2(table_screen_rect.left(), sy),
+                                    egui::pos2(table_screen_rect.right(), sy),
+                                ],
+                                egui::Stroke::new(1.2, div_color),
+                            );
+                            let handle_center = egui::pos2(table_screen_rect.center().x, sy);
+                            painter.rect_filled(
+                                egui::Rect::from_center_size(handle_center, egui::vec2(14.0, 5.0)),
+                                1.5,
+                                egui::Color32::from_rgb(147, 51, 234),
+                            );
+                        }
+                    }
+
+                    // Selected VectorPathNode Bézier control handles & tangent lines.
+                    if self.bezier_edit_mode
+                        && let Some(selected_id) = self.selected_node
+                        && let Some(SceneNode::VectorPath(vp)) = page.node(selected_id)
+                    {
+                        let active_drag = self.bezier_drag_state.filter(|d| d.node_id == vp.id);
+                        let line_stroke =
+                            egui::Stroke::new(1.1, egui::Color32::from_rgb(100, 116, 139));
+                        let anchor_color = egui::Color32::from_rgb(234, 88, 12);
+                        let selected_anchor_color = egui::Color32::from_rgb(37, 99, 235);
+
+                        for (sp_idx, sp) in vp.subpaths.iter().enumerate() {
+                            for (pt_idx, pt) in sp.points.iter().enumerate() {
+                                let effective = active_drag
+                                    .filter(|d| {
+                                        d.subpath_index == sp_idx && d.point_index == pt_idx
+                                    })
+                                    .map_or(*pt, |drag| {
+                                        let delta = compute_local_delta(
+                                            drag.start_pointer,
+                                            drag.current_pointer,
+                                            media_box,
+                                            page_rect,
+                                            drag.node_transform,
+                                        );
+                                        compute_dragged_bezier_point(
+                                            drag.origin_point,
+                                            drag.kind,
+                                            delta,
+                                        )
+                                    });
+
+                                let anchor_screen = page_point_to_screen(
+                                    vp.transform * effective.pos,
+                                    media_box,
+                                    page_rect,
+                                );
+
+                                for h_local in [effective.handle_in, effective.handle_out]
+                                    .into_iter()
+                                    .flatten()
+                                {
+                                    let h_screen = page_point_to_screen(
+                                        vp.transform * h_local,
+                                        media_box,
+                                        page_rect,
+                                    );
+                                    painter.line_segment([anchor_screen, h_screen], line_stroke);
+                                    painter.circle_filled(h_screen, 3.8, egui::Color32::WHITE);
+                                    painter.circle_stroke(
+                                        h_screen,
+                                        3.8,
+                                        egui::Stroke::new(1.4, anchor_color),
+                                    );
+                                }
+
+                                let is_pt_selected =
+                                    self.selected_bezier_point == Some((sp_idx, pt_idx));
+                                let fill = if is_pt_selected {
+                                    selected_anchor_color
+                                } else {
+                                    anchor_color
+                                };
+                                if effective.smooth {
+                                    painter.circle_filled(anchor_screen, 5.2, fill);
+                                    painter.circle_stroke(
+                                        anchor_screen,
+                                        5.2,
+                                        egui::Stroke::new(1.2, egui::Color32::WHITE),
+                                    );
+                                } else {
+                                    let r = egui::Rect::from_center_size(
+                                        anchor_screen,
+                                        egui::vec2(9.0, 9.0),
+                                    );
+                                    painter.rect_filled(r, 0.0, fill);
+                                    painter.rect_stroke(
+                                        r,
+                                        0.0,
+                                        egui::Stroke::new(1.2, egui::Color32::WHITE),
+                                        egui::StrokeKind::Outside,
+                                    );
+                                }
+                            }
+                        }
+                    }
+
                     // Highlight active search match node on the current page.
                     if self.search_open
                         && let Some(active_match) =
@@ -2694,39 +4093,75 @@ impl EditPdfApp {
                     // Compute overlay bounds if an in-place text edit session is active on this page.
                     if let Some(session) = self.editing_text.as_ref()
                         && session.page_id == page_id
-                        && let Some(node @ SceneNode::TextBlock(tb)) = page.node(session.node_id)
-                        && let Some(bounds) = node.bounds()
                     {
-                        let screen_rect = page_rect_to_screen(bounds, media_box, page_rect);
-                        let font_size = tb
-                            .paragraphs
-                            .first()
-                            .and_then(|p| p.runs.first())
-                            .map_or(12.0_f32, |r| r.style.font_size);
-                        pending_editor_area = Some((screen_rect, font_size));
+                        if let Some((row, col)) = session.table_cell
+                            && let Some(SceneNode::Table(tbl)) = page.node(session.node_id)
+                            && row < tbl.row_count()
+                            && col < tbl.col_count()
+                        {
+                            let col_xs = table_col_x_offsets(tbl);
+                            let row_ys = table_row_y_offsets(tbl);
+                            let cell_rect = Rect::new(
+                                col_xs[col],
+                                row_ys[row],
+                                col_xs[col + 1],
+                                row_ys[row + 1],
+                            );
+                            let screen_rect = page_rect_to_screen(cell_rect, media_box, page_rect);
+                            let font_size = tbl
+                                .cells
+                                .get(row)
+                                .and_then(|r| r.get(col))
+                                .and_then(|c| c.content.paragraphs.first())
+                                .and_then(|p| p.runs.first())
+                                .map_or(11.0_f32, |r| r.style.font_size);
+                            pending_editor_area = Some((screen_rect, font_size));
+                        } else if let Some(node @ SceneNode::TextBlock(tb)) =
+                            page.node(session.node_id)
+                            && let Some(bounds) = node.bounds()
+                        {
+                            let screen_rect = page_rect_to_screen(bounds, media_box, page_rect);
+                            let font_size = tb
+                                .paragraphs
+                                .first()
+                                .and_then(|p| p.runs.first())
+                                .map_or(12.0_f32, |r| r.style.font_size);
+                            pending_editor_area = Some((screen_rect, font_size));
+                        }
                     }
 
-                    // Double-click a TextBlockNode to begin in-place editing.
+                    // Double-click to edit text, table cell, or toggle Bézier edit mode.
                     if response.double_clicked()
                         && let Some(pointer_pos) = response.interact_pointer_pos()
                     {
                         if page_is_pristine {
                             pending_extract_page = Some(page_index);
                         }
-                        let hit_text = page.nodes.iter().rev().find_map(|node| {
-                            let SceneNode::TextBlock(tb) = node else {
-                                return None;
-                            };
-                            let bounds = node.bounds()?;
-                            let screen_rect = page_rect_to_screen(bounds, media_box, page_rect);
-                            screen_rect.contains(pointer_pos).then_some(tb.id)
+                        let hit_node = page.nodes.iter().rev().find(|node| {
+                            node.bounds().is_some_and(|b| {
+                                page_rect_to_screen(b, media_box, page_rect).contains(pointer_pos)
+                            })
                         });
-                        if let Some(node_id) = hit_text {
-                            pending_start_edit = Some((page_id, node_id));
+                        match hit_node {
+                            Some(SceneNode::TextBlock(tb)) => {
+                                pending_start_edit = Some((page_id, tb.id));
+                            }
+                            Some(SceneNode::Table(tbl)) => {
+                                if let Some((r, c)) =
+                                    hit_test_table_cell(tbl, pointer_pos, media_box, page_rect)
+                                {
+                                    pending_start_table_edit = Some((page_id, tbl.id, r, c));
+                                }
+                            }
+                            Some(SceneNode::VectorPath(vp)) => {
+                                new_selected_node = Some(Some(vp.id));
+                                pending_toggle_bezier = true;
+                            }
+                            _ => {}
                         }
                     }
 
-                    // Click to select (extracting scene graph automatically on demand).
+                    // Click to select (node, table cell, or Bézier anchor point).
                     if self.editing_text.is_none()
                         && response.clicked()
                         && let Some(pointer_pos) = response.interact_pointer_pos()
@@ -2734,15 +4169,42 @@ impl EditPdfApp {
                         if page_is_pristine {
                             pending_extract_page = Some(page_index);
                         }
-                        let hit = page.nodes.iter().rev().find_map(|node| {
-                            let bounds = node.bounds()?;
-                            let screen_rect = page_rect_to_screen(bounds, media_box, page_rect);
-                            screen_rect.contains(pointer_pos).then_some(node.id())
-                        });
-                        new_selected_node = Some(hit);
+
+                        let mut handled = false;
+                        if self.bezier_edit_mode
+                            && let Some(selected_id) = self.selected_node
+                            && let Some(SceneNode::VectorPath(vp)) = page.node(selected_id)
+                            && let Some((sp_idx, pt_idx, _kind)) =
+                                hit_test_bezier_handle(vp, pointer_pos, media_box, page_rect)
+                        {
+                            new_selected_bezier_point = Some(Some((sp_idx, pt_idx)));
+                            handled = true;
+                        }
+
+                        if !handled {
+                            let hit = page.nodes.iter().rev().find(|node| {
+                                node.bounds().is_some_and(|b| {
+                                    page_rect_to_screen(b, media_box, page_rect)
+                                        .contains(pointer_pos)
+                                })
+                            });
+                            if let Some(node) = hit {
+                                new_selected_node = Some(Some(node.id()));
+                                if let SceneNode::Table(tbl) = node {
+                                    new_selected_table_cell = Some(hit_test_table_cell(
+                                        tbl,
+                                        pointer_pos,
+                                        media_box,
+                                        page_rect,
+                                    ));
+                                }
+                            } else {
+                                new_selected_node = Some(None);
+                            }
+                        }
                     }
 
-                    // Drag-to-move interaction.
+                    // Drag-started: prioritize Bézier handle -> table divider -> move node.
                     if self.editing_text.is_none()
                         && response.drag_started()
                         && let Some(start_pos) = response.interact_pointer_pos()
@@ -2750,18 +4212,51 @@ impl EditPdfApp {
                         if page_is_pristine {
                             pending_extract_page = Some(page_index);
                         }
-                        let hit_node = self
-                            .selected_node
-                            .and_then(|id| {
-                                let node = page.node(id)?;
-                                let bounds = node.bounds()?;
-                                let screen_rect = page_rect_to_screen(bounds, media_box, page_rect);
-                                screen_rect
-                                    .contains(start_pos)
-                                    .then_some((node.id(), bounds))
-                            })
-                            .or_else(|| {
-                                page.nodes.iter().rev().find_map(|node| {
+
+                        let mut started_sub_drag = false;
+
+                        if self.bezier_edit_mode
+                            && let Some(selected_id) = self.selected_node
+                            && let Some(SceneNode::VectorPath(vp)) = page.node(selected_id)
+                            && let Some((sp_idx, pt_idx, kind)) =
+                                hit_test_bezier_handle(vp, start_pos, media_box, page_rect)
+                            && let Some(origin_point) = vp
+                                .subpaths
+                                .get(sp_idx)
+                                .and_then(|s| s.points.get(pt_idx))
+                                .copied()
+                        {
+                            self.bezier_drag_state = Some(BezierDragState {
+                                page_id,
+                                node_id: vp.id,
+                                subpath_index: sp_idx,
+                                point_index: pt_idx,
+                                kind,
+                                start_pointer: start_pos,
+                                current_pointer: start_pos,
+                                origin_point,
+                                node_transform: vp.transform,
+                            });
+                            new_selected_bezier_point = Some(Some((sp_idx, pt_idx)));
+                            started_sub_drag = true;
+                        }
+
+                        if !started_sub_drag
+                            && let Some(selected_id) = self.selected_node
+                            && let Some(SceneNode::Table(tbl)) = page.node(selected_id)
+                            && let Some(div_drag) = hit_test_table_divider(
+                                page_id, tbl, start_pos, media_box, page_rect,
+                            )
+                        {
+                            self.table_divider_drag = Some(div_drag);
+                            started_sub_drag = true;
+                        }
+
+                        if !started_sub_drag {
+                            let hit_node = self
+                                .selected_node
+                                .and_then(|id| {
+                                    let node = page.node(id)?;
                                     let bounds = node.bounds()?;
                                     let screen_rect =
                                         page_rect_to_screen(bounds, media_box, page_rect);
@@ -2769,57 +4264,193 @@ impl EditPdfApp {
                                         .contains(start_pos)
                                         .then_some((node.id(), bounds))
                                 })
-                            });
+                                .or_else(|| {
+                                    page.nodes.iter().rev().find_map(|node| {
+                                        let bounds = node.bounds()?;
+                                        let screen_rect =
+                                            page_rect_to_screen(bounds, media_box, page_rect);
+                                        screen_rect
+                                            .contains(start_pos)
+                                            .then_some((node.id(), bounds))
+                                    })
+                                });
 
-                        if let Some((node_id, origin_bounds)) = hit_node {
-                            self.drag_state = Some(DragState {
-                                page_id,
-                                node_id,
-                                start_pointer: start_pos,
-                                current_pointer: start_pos,
-                                origin_bounds,
-                            });
-                            new_selected_node = Some(Some(node_id));
+                            if let Some((node_id, origin_bounds)) = hit_node {
+                                self.drag_state = Some(DragState {
+                                    page_id,
+                                    node_id,
+                                    start_pointer: start_pos,
+                                    current_pointer: start_pos,
+                                    origin_bounds,
+                                });
+                                new_selected_node = Some(Some(node_id));
+                            }
                         }
                     }
 
-                    if response.dragged()
-                        && let Some(drag) = self.drag_state.as_mut()
-                    {
-                        if let Some(pos) = response.interact_pointer_pos() {
-                            drag.current_pointer = pos;
+                    if response.dragged() {
+                        if let Some(drag) = self.bezier_drag_state.as_mut() {
+                            if let Some(pos) = response.interact_pointer_pos() {
+                                drag.current_pointer = pos;
+                            }
+                        } else if let Some(div_drag) = self.table_divider_drag.as_mut() {
+                            if let Some(pos) = response.interact_pointer_pos() {
+                                match div_drag {
+                                    TableDividerDrag::Column {
+                                        current_pointer_x,
+                                        node_id,
+                                        ..
+                                    } => {
+                                        *current_pointer_x = pos.x;
+                                        if let Some(SceneNode::Table(tbl)) = page.node(*node_id) {
+                                            let tr = page_rect_to_screen(
+                                                tbl.bounds, media_box, page_rect,
+                                            );
+                                            painter.line_segment(
+                                                [
+                                                    egui::pos2(pos.x, tr.top()),
+                                                    egui::pos2(pos.x, tr.bottom()),
+                                                ],
+                                                egui::Stroke::new(
+                                                    2.0,
+                                                    egui::Color32::from_rgb(147, 51, 234),
+                                                ),
+                                            );
+                                        }
+                                    }
+                                    TableDividerDrag::Row {
+                                        current_pointer_y,
+                                        node_id,
+                                        ..
+                                    } => {
+                                        *current_pointer_y = pos.y;
+                                        if let Some(SceneNode::Table(tbl)) = page.node(*node_id) {
+                                            let tr = page_rect_to_screen(
+                                                tbl.bounds, media_box, page_rect,
+                                            );
+                                            painter.line_segment(
+                                                [
+                                                    egui::pos2(tr.left(), pos.y),
+                                                    egui::pos2(tr.right(), pos.y),
+                                                ],
+                                                egui::Stroke::new(
+                                                    2.0,
+                                                    egui::Color32::from_rgb(147, 51, 234),
+                                                ),
+                                            );
+                                        }
+                                    }
+                                }
+                            }
+                        } else if let Some(drag) = self.drag_state.as_mut() {
+                            if let Some(pos) = response.interact_pointer_pos() {
+                                drag.current_pointer = pos;
+                            }
+                            let delta = drag.current_pointer - drag.start_pointer;
+                            let preview_rect =
+                                page_rect_to_screen(drag.origin_bounds, media_box, page_rect)
+                                    .translate(delta);
+                            painter.rect_filled(
+                                preview_rect,
+                                0.0,
+                                egui::Color32::from_rgba_unmultiplied(37, 99, 235, 36),
+                            );
+                            draw_dashed_rect(
+                                painter,
+                                preview_rect,
+                                egui::Stroke::new(2.0, egui::Color32::from_rgb(37, 99, 235)),
+                                6.0,
+                                4.0,
+                            );
                         }
-                        let delta = drag.current_pointer - drag.start_pointer;
-                        let preview_rect =
-                            page_rect_to_screen(drag.origin_bounds, media_box, page_rect)
-                                .translate(delta);
-                        painter.rect_filled(
-                            preview_rect,
-                            0.0,
-                            egui::Color32::from_rgba_unmultiplied(37, 99, 235, 36),
-                        );
-                        draw_dashed_rect(
-                            painter,
-                            preview_rect,
-                            egui::Stroke::new(2.0, egui::Color32::from_rgb(37, 99, 235)),
-                            6.0,
-                            4.0,
-                        );
                     }
 
-                    if response.drag_stopped()
-                        && let Some(drag) = self.drag_state.take()
-                    {
-                        let end_pos = response
-                            .interact_pointer_pos()
-                            .unwrap_or(drag.current_pointer);
-                        let dx_screen = end_pos.x - drag.start_pointer.x;
-                        let dy_screen = end_pos.y - drag.start_pointer.y;
-                        let pts_per_px = f64::from(100.0 / self.zoom_percent.max(1.0));
-                        let dx_pt = f64::from(dx_screen) * pts_per_px;
-                        let dy_pt = f64::from(dy_screen) * pts_per_px;
-                        if dx_pt.abs() > 0.5 || dy_pt.abs() > 0.5 {
-                            pending_move = Some((drag.page_id, drag.node_id, dx_pt, dy_pt));
+                    if response.drag_stopped() {
+                        if let Some(drag) = self.bezier_drag_state.take() {
+                            let end_pos = response
+                                .interact_pointer_pos()
+                                .unwrap_or(drag.current_pointer);
+                            if (end_pos - drag.start_pointer).length() > 0.5 {
+                                let local_delta = compute_local_delta(
+                                    drag.start_pointer,
+                                    end_pos,
+                                    media_box,
+                                    page_rect,
+                                    drag.node_transform,
+                                );
+                                let updated = compute_dragged_bezier_point(
+                                    drag.origin_point,
+                                    drag.kind,
+                                    local_delta,
+                                );
+                                pending_bezier_edit = Some((
+                                    drag.page_id,
+                                    drag.node_id,
+                                    drag.subpath_index,
+                                    drag.point_index,
+                                    updated,
+                                ));
+                            }
+                        } else if let Some(div_drag) = self.table_divider_drag.take() {
+                            let pts_per_px = f64::from(100.0 / self.zoom_percent.max(1.0));
+                            match div_drag {
+                                TableDividerDrag::Column {
+                                    page_id,
+                                    node_id,
+                                    col_index,
+                                    start_pointer_x,
+                                    current_pointer_x,
+                                    start_width,
+                                    ..
+                                } => {
+                                    let end_x = response
+                                        .interact_pointer_pos()
+                                        .map_or(current_pointer_x, |p| p.x);
+                                    let delta_pt = f64::from(end_x - start_pointer_x) * pts_per_px;
+                                    if delta_pt.abs() > 0.5 {
+                                        pending_col_resize = Some((
+                                            page_id,
+                                            node_id,
+                                            col_index,
+                                            (start_width + delta_pt).max(12.0),
+                                        ));
+                                    }
+                                }
+                                TableDividerDrag::Row {
+                                    page_id,
+                                    node_id,
+                                    row_index,
+                                    start_pointer_y,
+                                    current_pointer_y,
+                                    start_height,
+                                    ..
+                                } => {
+                                    let end_y = response
+                                        .interact_pointer_pos()
+                                        .map_or(current_pointer_y, |p| p.y);
+                                    let delta_pt = f64::from(end_y - start_pointer_y) * pts_per_px;
+                                    if delta_pt.abs() > 0.5 {
+                                        pending_row_resize = Some((
+                                            page_id,
+                                            node_id,
+                                            row_index,
+                                            (start_height + delta_pt).max(12.0),
+                                        ));
+                                    }
+                                }
+                            }
+                        } else if let Some(drag) = self.drag_state.take() {
+                            let end_pos = response
+                                .interact_pointer_pos()
+                                .unwrap_or(drag.current_pointer);
+                            let dx_screen = end_pos.x - drag.start_pointer.x;
+                            let dy_screen = end_pos.y - drag.start_pointer.y;
+                            let pts_per_px = f64::from(100.0 / self.zoom_percent.max(1.0));
+                            let dx_pt = f64::from(dx_screen) * pts_per_px;
+                            let dy_pt = f64::from(dy_screen) * pts_per_px;
+                            if dx_pt.abs() > 0.5 || dy_pt.abs() > 0.5 {
+                                pending_move = Some((drag.page_id, drag.node_id, dx_pt, dy_pt));
+                            }
                         }
                     }
 
@@ -2831,11 +4462,26 @@ impl EditPdfApp {
         if let Some(idx) = pending_extract_page {
             self.ensure_scene_graph_extracted(idx);
         }
-        if let Some(hit) = new_selected_node
-            && self.selected_node != hit
-        {
-            self.selected_node = hit;
-            self.invalidate_live_overlay();
+        if let Some(hit) = new_selected_node {
+            self.set_selected_node(hit);
+        }
+        if let Some(cell) = new_selected_table_cell {
+            self.selected_table_cell = cell;
+        }
+        if let Some(pt) = new_selected_bezier_point {
+            self.selected_bezier_point = pt;
+        }
+        if pending_toggle_bezier {
+            self.bezier_edit_mode = !self.bezier_edit_mode;
+            self.bezier_drag_state = None;
+            if self.bezier_edit_mode && self.selected_bezier_point.is_none() {
+                self.selected_bezier_point = Some((0, 0));
+            }
+            self.status_message = if self.bezier_edit_mode {
+                String::from("Modalità modifica nodi Bézier attiva")
+            } else {
+                String::from("Modalità modifica nodi Bézier disattivata")
+            };
         }
         if let Some((page_id, node_id, dx, dy)) = pending_move {
             self.execute_command(
@@ -2844,8 +4490,38 @@ impl EditPdfApp {
                 Some("Oggetto spostato"),
             );
         }
+        if let Some((page_id, node_id, col_index, new_width)) = pending_col_resize {
+            self.execute_command(
+                Box::new(ResizeTableColumnCommand::new(
+                    page_id, node_id, col_index, new_width,
+                )),
+                false,
+                Some("Colonna ridimensionata"),
+            );
+        }
+        if let Some((page_id, node_id, row_index, new_height)) = pending_row_resize {
+            self.execute_command(
+                Box::new(ResizeTableRowCommand::new(
+                    page_id, node_id, row_index, new_height,
+                )),
+                false,
+                Some("Riga ridimensionata"),
+            );
+        }
+        if let Some((page_id, node_id, sp_idx, pt_idx, new_pt)) = pending_bezier_edit {
+            self.execute_command(
+                Box::new(EditBezierPointCommand::new(
+                    page_id, node_id, sp_idx, pt_idx, new_pt,
+                )),
+                false,
+                Some("Punto Bézier aggiornato"),
+            );
+        }
         if let Some((page_id, node_id)) = pending_start_edit {
             self.begin_text_edit(page_id, node_id);
+        }
+        if let Some((page_id, node_id, row, col)) = pending_start_table_edit {
+            self.begin_table_cell_edit(page_id, node_id, row, col);
         }
 
         // Render floating in-place text editor over the active TextBlockNode.
@@ -2974,6 +4650,225 @@ fn page_rect_to_screen(bounds: Rect, media_box: Rect, screen_page_rect: egui::Re
         egui::pos2(x0.min(x1), y0.min(y1)),
         egui::pos2(x0.max(x1), y0.max(y1)),
     )
+}
+
+fn page_point_to_screen(pt: Point, media_box: Rect, screen_page_rect: egui::Rect) -> egui::Pos2 {
+    let page_w = media_box.width().max(1.0) as f32;
+    let page_h = media_box.height().max(1.0) as f32;
+    let scale_x = screen_page_rect.width() / page_w;
+    let scale_y = screen_page_rect.height() / page_h;
+    egui::pos2(
+        screen_page_rect.left() + (pt.x - media_box.x0) as f32 * scale_x,
+        screen_page_rect.top() + (pt.y - media_box.y0) as f32 * scale_y,
+    )
+}
+
+fn screen_point_to_page(pos: egui::Pos2, media_box: Rect, screen_page_rect: egui::Rect) -> Point {
+    let page_w = media_box.width().max(1.0);
+    let page_h = media_box.height().max(1.0);
+    let nx = f64::from((pos.x - screen_page_rect.left()) / screen_page_rect.width().max(1.0));
+    let ny = f64::from((pos.y - screen_page_rect.top()) / screen_page_rect.height().max(1.0));
+    Point::new(media_box.x0 + nx * page_w, media_box.y0 + ny * page_h)
+}
+
+fn color_to_egui(c: Color) -> egui::Color32 {
+    egui::Color32::from_rgba_unmultiplied(c.r, c.g, c.b, c.a)
+}
+
+fn egui_to_color(c: egui::Color32) -> Color {
+    Color::rgba(c.r(), c.g(), c.b(), c.a())
+}
+
+fn table_col_x_offsets(table: &TableNode) -> Vec<f64> {
+    let mut xs = Vec::with_capacity(table.col_widths.len() + 1);
+    let mut acc = table.bounds.x0;
+    xs.push(acc);
+    for &w in &table.col_widths {
+        acc += w;
+        xs.push(acc);
+    }
+    xs
+}
+
+fn table_row_y_offsets(table: &TableNode) -> Vec<f64> {
+    let mut ys = Vec::with_capacity(table.row_heights.len() + 1);
+    let mut acc = table.bounds.y0;
+    ys.push(acc);
+    for &h in &table.row_heights {
+        acc += h;
+        ys.push(acc);
+    }
+    ys
+}
+
+fn hit_test_table_cell(
+    table: &TableNode,
+    pointer_pos: egui::Pos2,
+    media_box: Rect,
+    page_rect: egui::Rect,
+) -> Option<(usize, usize)> {
+    let col_xs = table_col_x_offsets(table);
+    let row_ys = table_row_y_offsets(table);
+    let pt = screen_point_to_page(pointer_pos, media_box, page_rect);
+
+    let col = (0..table.col_widths.len()).find(|&c| pt.x >= col_xs[c] && pt.x <= col_xs[c + 1])?;
+    let row = (0..table.row_heights.len()).find(|&r| pt.y >= row_ys[r] && pt.y <= row_ys[r + 1])?;
+    Some((row, col))
+}
+
+fn hit_test_table_divider(
+    page_id: PageId,
+    table: &TableNode,
+    pointer_pos: egui::Pos2,
+    media_box: Rect,
+    page_rect: egui::Rect,
+) -> Option<TableDividerDrag> {
+    const TOL_PX: f32 = 5.5;
+    let tr = page_rect_to_screen(table.bounds, media_box, page_rect);
+    let col_xs = table_col_x_offsets(table);
+    let row_ys = table_row_y_offsets(table);
+
+    if pointer_pos.y >= tr.top() - TOL_PX && pointer_pos.y <= tr.bottom() + TOL_PX {
+        for (div_idx, &x_pt) in col_xs.iter().enumerate().skip(1) {
+            let sx =
+                page_point_to_screen(Point::new(x_pt, table.bounds.y0), media_box, page_rect).x;
+            if (pointer_pos.x - sx).abs() <= TOL_PX {
+                let col_index = div_idx - 1;
+                return Some(TableDividerDrag::Column {
+                    page_id,
+                    node_id: table.id,
+                    col_index,
+                    start_pointer_x: pointer_pos.x,
+                    current_pointer_x: pointer_pos.x,
+                    start_width: table.col_widths[col_index],
+                });
+            }
+        }
+    }
+
+    if pointer_pos.x >= tr.left() - TOL_PX && pointer_pos.x <= tr.right() + TOL_PX {
+        for (div_idx, &y_pt) in row_ys.iter().enumerate().skip(1) {
+            let sy =
+                page_point_to_screen(Point::new(table.bounds.x0, y_pt), media_box, page_rect).y;
+            if (pointer_pos.y - sy).abs() <= TOL_PX {
+                let row_index = div_idx - 1;
+                return Some(TableDividerDrag::Row {
+                    page_id,
+                    node_id: table.id,
+                    row_index,
+                    start_pointer_y: pointer_pos.y,
+                    current_pointer_y: pointer_pos.y,
+                    start_height: table.row_heights[row_index],
+                });
+            }
+        }
+    }
+
+    None
+}
+
+fn compute_local_delta(
+    start_pos: egui::Pos2,
+    end_pos: egui::Pos2,
+    media_box: Rect,
+    page_rect: egui::Rect,
+    transform: Affine,
+) -> kurbo::Vec2 {
+    let p0 = screen_point_to_page(start_pos, media_box, page_rect);
+    let p1 = screen_point_to_page(end_pos, media_box, page_rect);
+    if transform.determinant().abs() > 1e-9 {
+        let inv = transform.inverse();
+        (inv * p1) - (inv * p0)
+    } else {
+        p1 - p0
+    }
+}
+
+fn compute_dragged_bezier_point(
+    origin: AnchorPoint,
+    kind: BezierHandleKind,
+    local_delta: kurbo::Vec2,
+) -> AnchorPoint {
+    let mut pt = origin;
+    match kind {
+        BezierHandleKind::Anchor => {
+            pt.pos += local_delta;
+            if let Some(h_in) = &mut pt.handle_in {
+                *h_in += local_delta;
+            }
+            if let Some(h_out) = &mut pt.handle_out {
+                *h_out += local_delta;
+            }
+        }
+        BezierHandleKind::HandleIn => {
+            let new_in = origin.handle_in.unwrap_or(origin.pos) + local_delta;
+            pt.handle_in = Some(new_in);
+            if pt.smooth && pt.handle_out.is_some() {
+                pt.handle_out = Some(pt.pos - (new_in - pt.pos));
+            }
+        }
+        BezierHandleKind::HandleOut => {
+            let new_out = origin.handle_out.unwrap_or(origin.pos) + local_delta;
+            pt.handle_out = Some(new_out);
+            if pt.smooth && pt.handle_in.is_some() {
+                pt.handle_in = Some(pt.pos - (new_out - pt.pos));
+            }
+        }
+    }
+    pt
+}
+
+fn hit_test_bezier_handle(
+    vp: &VectorPathNode,
+    pointer_pos: egui::Pos2,
+    media_box: Rect,
+    page_rect: egui::Rect,
+) -> Option<(usize, usize, BezierHandleKind)> {
+    const HIT_RADIUS_PX: f32 = 8.0;
+
+    // Prefer control handles first so overlapping handles remain easy to grab.
+    for (sp_idx, sp) in vp.subpaths.iter().enumerate() {
+        for (pt_idx, pt) in sp.points.iter().enumerate() {
+            if let Some(h_in) = pt.handle_in {
+                let s = page_point_to_screen(vp.transform * h_in, media_box, page_rect);
+                if (pointer_pos - s).length() <= HIT_RADIUS_PX {
+                    return Some((sp_idx, pt_idx, BezierHandleKind::HandleIn));
+                }
+            }
+            if let Some(h_out) = pt.handle_out {
+                let s = page_point_to_screen(vp.transform * h_out, media_box, page_rect);
+                if (pointer_pos - s).length() <= HIT_RADIUS_PX {
+                    return Some((sp_idx, pt_idx, BezierHandleKind::HandleOut));
+                }
+            }
+        }
+    }
+
+    for (sp_idx, sp) in vp.subpaths.iter().enumerate() {
+        for (pt_idx, pt) in sp.points.iter().enumerate() {
+            let s = page_point_to_screen(vp.transform * pt.pos, media_box, page_rect);
+            if (pointer_pos - s).length() <= HIT_RADIUS_PX {
+                return Some((sp_idx, pt_idx, BezierHandleKind::Anchor));
+            }
+        }
+    }
+
+    None
+}
+
+fn bezier_segment_midpoint(a: AnchorPoint, b: AnchorPoint) -> Point {
+    match (a.handle_out, b.handle_in) {
+        (None, None) => Point::new((a.pos.x + b.pos.x) * 0.5, (a.pos.y + b.pos.y) * 0.5),
+        (out_h, in_h) => {
+            let c1 = out_h.unwrap_or(a.pos);
+            let c2 = in_h.unwrap_or(b.pos);
+            // Cubic Bézier evaluated at t = 0.5: (p0 + 3*c1 + 3*c2 + p3) / 8
+            Point::new(
+                (a.pos.x + 3.0 * c1.x + 3.0 * c2.x + b.pos.x) * 0.125,
+                (a.pos.y + 3.0 * c1.y + 3.0 * c2.y + b.pos.y) * 0.125,
+            )
+        }
+    }
 }
 
 fn draw_dashed_rect(

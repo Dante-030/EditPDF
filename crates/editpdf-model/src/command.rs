@@ -5,7 +5,11 @@ use kurbo::{Affine, BezPath, Rect};
 use crate::document::{Document, ImageResourceId};
 use crate::error::ModelError;
 use crate::page::{Page, PageId, PageState, Rotation};
-use crate::scene::{NodeId, Paragraph, SceneNode, TextAlign, TextStyle};
+use crate::scene::{
+    Color, NodeId, Paragraph, ReflowMode, SceneNode, TextAlign, TextBlockNode, TextStyle,
+};
+use crate::table::{CellBorders, CellPadding, TableCell};
+use crate::vector::{AnchorPoint, Paint, StrokeStyle};
 
 /// An atomic, reversible edit operation on a [`Document`].
 pub trait EditCommand: Send + Sync {
@@ -1251,5 +1255,1536 @@ impl EditCommand for ReplaceTextBatchCommand {
 
     fn description(&self) -> &str {
         "Replace text"
+    }
+}
+
+const MIN_TABLE_EXTENT: f64 = 12.0;
+
+fn blank_table_cell(width: f64, height: f64, borders: CellBorders) -> TableCell {
+    TableCell {
+        content: TextBlockNode {
+            id: NodeId(0),
+            origin: None,
+            dirty: true,
+            bounds: Rect::new(0.0, 0.0, width, height),
+            transform: Affine::IDENTITY,
+            paragraphs: vec![Paragraph::default()],
+            reflow_mode: ReflowMode::AutoWrap,
+        },
+        rowspan: 1,
+        colspan: 1,
+        borders,
+        fill: None,
+        padding: CellPadding::default(),
+    }
+}
+
+/// Replaces the paragraphs inside a single cell of a [`crate::TableNode`].
+#[derive(Clone, Debug)]
+pub struct EditTableCellCommand {
+    pub page_id: PageId,
+    pub node_id: NodeId,
+    pub row: usize,
+    pub col: usize,
+    pub new_paragraphs: Vec<Paragraph>,
+    previous_paragraphs: Option<Vec<Paragraph>>,
+    previous_node_dirty: Option<bool>,
+    previous_page_state: Option<PageState>,
+}
+
+impl EditTableCellCommand {
+    #[must_use]
+    pub fn new(
+        page_id: PageId,
+        node_id: NodeId,
+        row: usize,
+        col: usize,
+        new_paragraphs: Vec<Paragraph>,
+    ) -> Self {
+        Self {
+            page_id,
+            node_id,
+            row,
+            col,
+            new_paragraphs,
+            previous_paragraphs: None,
+            previous_node_dirty: None,
+            previous_page_state: None,
+        }
+    }
+}
+
+impl EditCommand for EditTableCellCommand {
+    fn apply(&mut self, doc: &mut Document) -> Result<(), ModelError> {
+        let page = doc
+            .page_mut(self.page_id)
+            .ok_or(ModelError::PageNotFound(self.page_id))?;
+        let prev_page_state = page.state;
+        let node = page
+            .node_mut(self.node_id)
+            .ok_or(ModelError::NodeNotFound {
+                page_id: self.page_id,
+                node_id: self.node_id,
+            })?;
+        let SceneNode::Table(table) = node else {
+            return Err(ModelError::CommandFailed(format!(
+                "node {:?} is not a TableNode",
+                self.node_id
+            )));
+        };
+        let rows_len = table.cells.len();
+        let row = table
+            .cells
+            .get_mut(self.row)
+            .ok_or(ModelError::InvalidIndex {
+                index: self.row,
+                len: rows_len,
+            })?;
+        let row_len = row.len();
+        let cell = row.get_mut(self.col).ok_or(ModelError::InvalidIndex {
+            index: self.col,
+            len: row_len,
+        })?;
+        let prev_paragraphs = cell.content.paragraphs.clone();
+        let prev_dirty = table.dirty;
+
+        cell.content.paragraphs = self.new_paragraphs.clone();
+        cell.content.dirty = true;
+        table.dirty = true;
+        page.mark_dirty();
+
+        self.previous_paragraphs = Some(prev_paragraphs);
+        self.previous_node_dirty = Some(prev_dirty);
+        self.previous_page_state = Some(prev_page_state);
+        Ok(())
+    }
+
+    fn revert(&mut self, doc: &mut Document) -> Result<(), ModelError> {
+        let page = doc
+            .page_mut(self.page_id)
+            .ok_or(ModelError::PageNotFound(self.page_id))?;
+        let node = page
+            .node_mut(self.node_id)
+            .ok_or(ModelError::NodeNotFound {
+                page_id: self.page_id,
+                node_id: self.node_id,
+            })?;
+        let SceneNode::Table(table) = node else {
+            return Err(ModelError::CommandFailed(format!(
+                "node {:?} is not a TableNode",
+                self.node_id
+            )));
+        };
+        if let Some(prev_paragraphs) = self.previous_paragraphs.take()
+            && let Some(row) = table.cells.get_mut(self.row)
+            && let Some(cell) = row.get_mut(self.col)
+        {
+            cell.content.paragraphs = prev_paragraphs;
+        }
+        if let Some(prev_dirty) = self.previous_node_dirty.take() {
+            table.dirty = prev_dirty;
+        }
+        if let Some(prev_state) = self.previous_page_state.take() {
+            page.state = prev_state;
+        }
+        Ok(())
+    }
+
+    fn description(&self) -> &str {
+        "Edit table cell"
+    }
+}
+
+/// Resizes a single column of a [`crate::TableNode`] (clamped to `>= 12.0pt`).
+#[derive(Clone, Debug)]
+pub struct ResizeTableColumnCommand {
+    pub page_id: PageId,
+    pub node_id: NodeId,
+    pub col_index: usize,
+    pub new_width: f64,
+    previous_width: Option<f64>,
+    previous_bounds: Option<Rect>,
+    previous_node_dirty: Option<bool>,
+    previous_page_state: Option<PageState>,
+}
+
+impl ResizeTableColumnCommand {
+    #[must_use]
+    pub fn new(page_id: PageId, node_id: NodeId, col_index: usize, new_width: f64) -> Self {
+        Self {
+            page_id,
+            node_id,
+            col_index,
+            new_width,
+            previous_width: None,
+            previous_bounds: None,
+            previous_node_dirty: None,
+            previous_page_state: None,
+        }
+    }
+}
+
+impl EditCommand for ResizeTableColumnCommand {
+    fn apply(&mut self, doc: &mut Document) -> Result<(), ModelError> {
+        let page = doc
+            .page_mut(self.page_id)
+            .ok_or(ModelError::PageNotFound(self.page_id))?;
+        let prev_page_state = page.state;
+        let node = page
+            .node_mut(self.node_id)
+            .ok_or(ModelError::NodeNotFound {
+                page_id: self.page_id,
+                node_id: self.node_id,
+            })?;
+        let SceneNode::Table(table) = node else {
+            return Err(ModelError::CommandFailed(format!(
+                "node {:?} is not a TableNode",
+                self.node_id
+            )));
+        };
+        let col_len = table.col_widths.len();
+        let width = table
+            .col_widths
+            .get_mut(self.col_index)
+            .ok_or(ModelError::InvalidIndex {
+                index: self.col_index,
+                len: col_len,
+            })?;
+        let prev_width = *width;
+        let clamped = if self.new_width.is_finite() {
+            self.new_width.max(MIN_TABLE_EXTENT)
+        } else {
+            MIN_TABLE_EXTENT
+        };
+        let prev_bounds = table.bounds;
+        let prev_dirty = table.dirty;
+
+        *width = clamped;
+        let total_w: f64 = table.col_widths.iter().sum();
+        table.bounds = Rect::new(
+            table.bounds.x0,
+            table.bounds.y0,
+            table.bounds.x0 + total_w,
+            table.bounds.y1,
+        );
+        table.dirty = true;
+        page.mark_dirty();
+
+        self.previous_width = Some(prev_width);
+        self.previous_bounds = Some(prev_bounds);
+        self.previous_node_dirty = Some(prev_dirty);
+        self.previous_page_state = Some(prev_page_state);
+        Ok(())
+    }
+
+    fn revert(&mut self, doc: &mut Document) -> Result<(), ModelError> {
+        let page = doc
+            .page_mut(self.page_id)
+            .ok_or(ModelError::PageNotFound(self.page_id))?;
+        let node = page
+            .node_mut(self.node_id)
+            .ok_or(ModelError::NodeNotFound {
+                page_id: self.page_id,
+                node_id: self.node_id,
+            })?;
+        let SceneNode::Table(table) = node else {
+            return Err(ModelError::CommandFailed(format!(
+                "node {:?} is not a TableNode",
+                self.node_id
+            )));
+        };
+        if let Some(prev_width) = self.previous_width.take()
+            && let Some(slot) = table.col_widths.get_mut(self.col_index)
+        {
+            *slot = prev_width;
+        }
+        if let Some(prev_bounds) = self.previous_bounds.take() {
+            table.bounds = prev_bounds;
+        }
+        if let Some(prev_dirty) = self.previous_node_dirty.take() {
+            table.dirty = prev_dirty;
+        }
+        if let Some(prev_state) = self.previous_page_state.take() {
+            page.state = prev_state;
+        }
+        Ok(())
+    }
+
+    fn description(&self) -> &str {
+        "Resize table column"
+    }
+}
+
+/// Resizes a single row of a [`crate::TableNode`] (clamped to `>= 12.0pt`).
+#[derive(Clone, Debug)]
+pub struct ResizeTableRowCommand {
+    pub page_id: PageId,
+    pub node_id: NodeId,
+    pub row_index: usize,
+    pub new_height: f64,
+    previous_height: Option<f64>,
+    previous_bounds: Option<Rect>,
+    previous_node_dirty: Option<bool>,
+    previous_page_state: Option<PageState>,
+}
+
+impl ResizeTableRowCommand {
+    #[must_use]
+    pub fn new(page_id: PageId, node_id: NodeId, row_index: usize, new_height: f64) -> Self {
+        Self {
+            page_id,
+            node_id,
+            row_index,
+            new_height,
+            previous_height: None,
+            previous_bounds: None,
+            previous_node_dirty: None,
+            previous_page_state: None,
+        }
+    }
+}
+
+impl EditCommand for ResizeTableRowCommand {
+    fn apply(&mut self, doc: &mut Document) -> Result<(), ModelError> {
+        let page = doc
+            .page_mut(self.page_id)
+            .ok_or(ModelError::PageNotFound(self.page_id))?;
+        let prev_page_state = page.state;
+        let node = page
+            .node_mut(self.node_id)
+            .ok_or(ModelError::NodeNotFound {
+                page_id: self.page_id,
+                node_id: self.node_id,
+            })?;
+        let SceneNode::Table(table) = node else {
+            return Err(ModelError::CommandFailed(format!(
+                "node {:?} is not a TableNode",
+                self.node_id
+            )));
+        };
+        let row_len = table.row_heights.len();
+        let height = table
+            .row_heights
+            .get_mut(self.row_index)
+            .ok_or(ModelError::InvalidIndex {
+                index: self.row_index,
+                len: row_len,
+            })?;
+        let prev_height = *height;
+        let clamped = if self.new_height.is_finite() {
+            self.new_height.max(MIN_TABLE_EXTENT)
+        } else {
+            MIN_TABLE_EXTENT
+        };
+        let prev_bounds = table.bounds;
+        let prev_dirty = table.dirty;
+
+        *height = clamped;
+        let total_h: f64 = table.row_heights.iter().sum();
+        table.bounds = Rect::new(
+            table.bounds.x0,
+            table.bounds.y0,
+            table.bounds.x1,
+            table.bounds.y0 + total_h,
+        );
+        table.dirty = true;
+        page.mark_dirty();
+
+        self.previous_height = Some(prev_height);
+        self.previous_bounds = Some(prev_bounds);
+        self.previous_node_dirty = Some(prev_dirty);
+        self.previous_page_state = Some(prev_page_state);
+        Ok(())
+    }
+
+    fn revert(&mut self, doc: &mut Document) -> Result<(), ModelError> {
+        let page = doc
+            .page_mut(self.page_id)
+            .ok_or(ModelError::PageNotFound(self.page_id))?;
+        let node = page
+            .node_mut(self.node_id)
+            .ok_or(ModelError::NodeNotFound {
+                page_id: self.page_id,
+                node_id: self.node_id,
+            })?;
+        let SceneNode::Table(table) = node else {
+            return Err(ModelError::CommandFailed(format!(
+                "node {:?} is not a TableNode",
+                self.node_id
+            )));
+        };
+        if let Some(prev_height) = self.previous_height.take()
+            && let Some(slot) = table.row_heights.get_mut(self.row_index)
+        {
+            *slot = prev_height;
+        }
+        if let Some(prev_bounds) = self.previous_bounds.take() {
+            table.bounds = prev_bounds;
+        }
+        if let Some(prev_dirty) = self.previous_node_dirty.take() {
+            table.dirty = prev_dirty;
+        }
+        if let Some(prev_state) = self.previous_page_state.take() {
+            page.state = prev_state;
+        }
+        Ok(())
+    }
+
+    fn description(&self) -> &str {
+        "Resize table row"
+    }
+}
+
+/// Inserts a blank row into a [`crate::TableNode`].
+#[derive(Clone, Debug)]
+pub struct InsertTableRowCommand {
+    pub page_id: PageId,
+    pub node_id: NodeId,
+    pub row_index: usize,
+    pub height: f64,
+    previous_bounds: Option<Rect>,
+    previous_node_dirty: Option<bool>,
+    previous_page_state: Option<PageState>,
+}
+
+impl InsertTableRowCommand {
+    #[must_use]
+    pub fn new(page_id: PageId, node_id: NodeId, row_index: usize, height: f64) -> Self {
+        Self {
+            page_id,
+            node_id,
+            row_index,
+            height,
+            previous_bounds: None,
+            previous_node_dirty: None,
+            previous_page_state: None,
+        }
+    }
+}
+
+impl EditCommand for InsertTableRowCommand {
+    fn apply(&mut self, doc: &mut Document) -> Result<(), ModelError> {
+        let page = doc
+            .page_mut(self.page_id)
+            .ok_or(ModelError::PageNotFound(self.page_id))?;
+        let prev_page_state = page.state;
+        let node = page
+            .node_mut(self.node_id)
+            .ok_or(ModelError::NodeNotFound {
+                page_id: self.page_id,
+                node_id: self.node_id,
+            })?;
+        let SceneNode::Table(table) = node else {
+            return Err(ModelError::CommandFailed(format!(
+                "node {:?} is not a TableNode",
+                self.node_id
+            )));
+        };
+        if self.row_index > table.row_heights.len() {
+            return Err(ModelError::InvalidIndex {
+                index: self.row_index,
+                len: table.row_heights.len(),
+            });
+        }
+        let h = self.height.max(MIN_TABLE_EXTENT);
+        let template_borders = table
+            .cells
+            .first()
+            .and_then(|r| r.first())
+            .map(|c| c.borders.clone())
+            .unwrap_or_else(|| CellBorders::all(crate::table::BorderStyle::default()));
+        let new_row: Vec<TableCell> = table
+            .col_widths
+            .iter()
+            .map(|&cw| blank_table_cell(cw, h, template_borders.clone()))
+            .collect();
+
+        let prev_bounds = table.bounds;
+        let prev_dirty = table.dirty;
+
+        table.row_heights.insert(self.row_index, h);
+        table.cells.insert(self.row_index, new_row);
+        let total_h: f64 = table.row_heights.iter().sum();
+        table.bounds = Rect::new(
+            table.bounds.x0,
+            table.bounds.y0,
+            table.bounds.x1,
+            table.bounds.y0 + total_h,
+        );
+        table.dirty = true;
+        page.mark_dirty();
+
+        self.previous_bounds = Some(prev_bounds);
+        self.previous_node_dirty = Some(prev_dirty);
+        self.previous_page_state = Some(prev_page_state);
+        Ok(())
+    }
+
+    fn revert(&mut self, doc: &mut Document) -> Result<(), ModelError> {
+        let page = doc
+            .page_mut(self.page_id)
+            .ok_or(ModelError::PageNotFound(self.page_id))?;
+        let node = page
+            .node_mut(self.node_id)
+            .ok_or(ModelError::NodeNotFound {
+                page_id: self.page_id,
+                node_id: self.node_id,
+            })?;
+        let SceneNode::Table(table) = node else {
+            return Err(ModelError::CommandFailed(format!(
+                "node {:?} is not a TableNode",
+                self.node_id
+            )));
+        };
+        if self.row_index < table.row_heights.len() {
+            table.row_heights.remove(self.row_index);
+        }
+        if self.row_index < table.cells.len() {
+            table.cells.remove(self.row_index);
+        }
+        if let Some(prev_bounds) = self.previous_bounds.take() {
+            table.bounds = prev_bounds;
+        }
+        if let Some(prev_dirty) = self.previous_node_dirty.take() {
+            table.dirty = prev_dirty;
+        }
+        if let Some(prev_state) = self.previous_page_state.take() {
+            page.state = prev_state;
+        }
+        Ok(())
+    }
+
+    fn description(&self) -> &str {
+        "Insert table row"
+    }
+}
+
+/// Deletes a row from a [`crate::TableNode`] (refuses to delete the last remaining row).
+#[derive(Clone, Debug)]
+pub struct DeleteTableRowCommand {
+    pub page_id: PageId,
+    pub node_id: NodeId,
+    pub row_index: usize,
+    removed_height: Option<f64>,
+    removed_cells: Option<Vec<TableCell>>,
+    previous_bounds: Option<Rect>,
+    previous_node_dirty: Option<bool>,
+    previous_page_state: Option<PageState>,
+}
+
+impl DeleteTableRowCommand {
+    #[must_use]
+    pub fn new(page_id: PageId, node_id: NodeId, row_index: usize) -> Self {
+        Self {
+            page_id,
+            node_id,
+            row_index,
+            removed_height: None,
+            removed_cells: None,
+            previous_bounds: None,
+            previous_node_dirty: None,
+            previous_page_state: None,
+        }
+    }
+}
+
+impl EditCommand for DeleteTableRowCommand {
+    fn apply(&mut self, doc: &mut Document) -> Result<(), ModelError> {
+        let page = doc
+            .page_mut(self.page_id)
+            .ok_or(ModelError::PageNotFound(self.page_id))?;
+        let prev_page_state = page.state;
+        let node = page
+            .node_mut(self.node_id)
+            .ok_or(ModelError::NodeNotFound {
+                page_id: self.page_id,
+                node_id: self.node_id,
+            })?;
+        let SceneNode::Table(table) = node else {
+            return Err(ModelError::CommandFailed(format!(
+                "node {:?} is not a TableNode",
+                self.node_id
+            )));
+        };
+        if table.row_heights.len() <= 1 {
+            return Err(ModelError::CommandFailed(
+                "cannot delete the last remaining row".to_owned(),
+            ));
+        }
+        if self.row_index >= table.row_heights.len() || self.row_index >= table.cells.len() {
+            return Err(ModelError::InvalidIndex {
+                index: self.row_index,
+                len: table.row_heights.len(),
+            });
+        }
+        let prev_bounds = table.bounds;
+        let prev_dirty = table.dirty;
+
+        let h = table.row_heights.remove(self.row_index);
+        let row = table.cells.remove(self.row_index);
+        let total_h: f64 = table.row_heights.iter().sum();
+        table.bounds = Rect::new(
+            table.bounds.x0,
+            table.bounds.y0,
+            table.bounds.x1,
+            table.bounds.y0 + total_h,
+        );
+        table.dirty = true;
+        page.mark_dirty();
+
+        self.removed_height = Some(h);
+        self.removed_cells = Some(row);
+        self.previous_bounds = Some(prev_bounds);
+        self.previous_node_dirty = Some(prev_dirty);
+        self.previous_page_state = Some(prev_page_state);
+        Ok(())
+    }
+
+    fn revert(&mut self, doc: &mut Document) -> Result<(), ModelError> {
+        let page = doc
+            .page_mut(self.page_id)
+            .ok_or(ModelError::PageNotFound(self.page_id))?;
+        let node = page
+            .node_mut(self.node_id)
+            .ok_or(ModelError::NodeNotFound {
+                page_id: self.page_id,
+                node_id: self.node_id,
+            })?;
+        let SceneNode::Table(table) = node else {
+            return Err(ModelError::CommandFailed(format!(
+                "node {:?} is not a TableNode",
+                self.node_id
+            )));
+        };
+        if let Some(h) = self.removed_height.take() {
+            let idx = self.row_index.min(table.row_heights.len());
+            table.row_heights.insert(idx, h);
+        }
+        if let Some(row) = self.removed_cells.take() {
+            let idx = self.row_index.min(table.cells.len());
+            table.cells.insert(idx, row);
+        }
+        if let Some(prev_bounds) = self.previous_bounds.take() {
+            table.bounds = prev_bounds;
+        }
+        if let Some(prev_dirty) = self.previous_node_dirty.take() {
+            table.dirty = prev_dirty;
+        }
+        if let Some(prev_state) = self.previous_page_state.take() {
+            page.state = prev_state;
+        }
+        Ok(())
+    }
+
+    fn description(&self) -> &str {
+        "Delete table row"
+    }
+}
+
+/// Inserts a blank column into a [`crate::TableNode`].
+#[derive(Clone, Debug)]
+pub struct InsertTableColumnCommand {
+    pub page_id: PageId,
+    pub node_id: NodeId,
+    pub col_index: usize,
+    pub width: f64,
+    previous_bounds: Option<Rect>,
+    previous_node_dirty: Option<bool>,
+    previous_page_state: Option<PageState>,
+}
+
+impl InsertTableColumnCommand {
+    #[must_use]
+    pub fn new(page_id: PageId, node_id: NodeId, col_index: usize, width: f64) -> Self {
+        Self {
+            page_id,
+            node_id,
+            col_index,
+            width,
+            previous_bounds: None,
+            previous_node_dirty: None,
+            previous_page_state: None,
+        }
+    }
+}
+
+impl EditCommand for InsertTableColumnCommand {
+    fn apply(&mut self, doc: &mut Document) -> Result<(), ModelError> {
+        let page = doc
+            .page_mut(self.page_id)
+            .ok_or(ModelError::PageNotFound(self.page_id))?;
+        let prev_page_state = page.state;
+        let node = page
+            .node_mut(self.node_id)
+            .ok_or(ModelError::NodeNotFound {
+                page_id: self.page_id,
+                node_id: self.node_id,
+            })?;
+        let SceneNode::Table(table) = node else {
+            return Err(ModelError::CommandFailed(format!(
+                "node {:?} is not a TableNode",
+                self.node_id
+            )));
+        };
+        if self.col_index > table.col_widths.len() {
+            return Err(ModelError::InvalidIndex {
+                index: self.col_index,
+                len: table.col_widths.len(),
+            });
+        }
+        let w = self.width.max(MIN_TABLE_EXTENT);
+        let template_borders = table
+            .cells
+            .first()
+            .and_then(|r| r.first())
+            .map(|c| c.borders.clone())
+            .unwrap_or_else(|| CellBorders::all(crate::table::BorderStyle::default()));
+
+        let prev_bounds = table.bounds;
+        let prev_dirty = table.dirty;
+
+        table.col_widths.insert(self.col_index, w);
+        for (row_idx, row) in table.cells.iter_mut().enumerate() {
+            let rh = table.row_heights.get(row_idx).copied().unwrap_or(24.0);
+            let idx = self.col_index.min(row.len());
+            row.insert(idx, blank_table_cell(w, rh, template_borders.clone()));
+        }
+        let total_w: f64 = table.col_widths.iter().sum();
+        table.bounds = Rect::new(
+            table.bounds.x0,
+            table.bounds.y0,
+            table.bounds.x0 + total_w,
+            table.bounds.y1,
+        );
+        table.dirty = true;
+        page.mark_dirty();
+
+        self.previous_bounds = Some(prev_bounds);
+        self.previous_node_dirty = Some(prev_dirty);
+        self.previous_page_state = Some(prev_page_state);
+        Ok(())
+    }
+
+    fn revert(&mut self, doc: &mut Document) -> Result<(), ModelError> {
+        let page = doc
+            .page_mut(self.page_id)
+            .ok_or(ModelError::PageNotFound(self.page_id))?;
+        let node = page
+            .node_mut(self.node_id)
+            .ok_or(ModelError::NodeNotFound {
+                page_id: self.page_id,
+                node_id: self.node_id,
+            })?;
+        let SceneNode::Table(table) = node else {
+            return Err(ModelError::CommandFailed(format!(
+                "node {:?} is not a TableNode",
+                self.node_id
+            )));
+        };
+        if self.col_index < table.col_widths.len() {
+            table.col_widths.remove(self.col_index);
+        }
+        for row in &mut table.cells {
+            if self.col_index < row.len() {
+                row.remove(self.col_index);
+            }
+        }
+        if let Some(prev_bounds) = self.previous_bounds.take() {
+            table.bounds = prev_bounds;
+        }
+        if let Some(prev_dirty) = self.previous_node_dirty.take() {
+            table.dirty = prev_dirty;
+        }
+        if let Some(prev_state) = self.previous_page_state.take() {
+            page.state = prev_state;
+        }
+        Ok(())
+    }
+
+    fn description(&self) -> &str {
+        "Insert table column"
+    }
+}
+
+/// Deletes a column from a [`crate::TableNode`] (refuses to delete the last remaining column).
+#[derive(Clone, Debug)]
+pub struct DeleteTableColumnCommand {
+    pub page_id: PageId,
+    pub node_id: NodeId,
+    pub col_index: usize,
+    removed_width: Option<f64>,
+    removed_cells: Option<Vec<TableCell>>,
+    previous_bounds: Option<Rect>,
+    previous_node_dirty: Option<bool>,
+    previous_page_state: Option<PageState>,
+}
+
+impl DeleteTableColumnCommand {
+    #[must_use]
+    pub fn new(page_id: PageId, node_id: NodeId, col_index: usize) -> Self {
+        Self {
+            page_id,
+            node_id,
+            col_index,
+            removed_width: None,
+            removed_cells: None,
+            previous_bounds: None,
+            previous_node_dirty: None,
+            previous_page_state: None,
+        }
+    }
+}
+
+impl EditCommand for DeleteTableColumnCommand {
+    fn apply(&mut self, doc: &mut Document) -> Result<(), ModelError> {
+        let page = doc
+            .page_mut(self.page_id)
+            .ok_or(ModelError::PageNotFound(self.page_id))?;
+        let prev_page_state = page.state;
+        let node = page
+            .node_mut(self.node_id)
+            .ok_or(ModelError::NodeNotFound {
+                page_id: self.page_id,
+                node_id: self.node_id,
+            })?;
+        let SceneNode::Table(table) = node else {
+            return Err(ModelError::CommandFailed(format!(
+                "node {:?} is not a TableNode",
+                self.node_id
+            )));
+        };
+        if table.col_widths.len() <= 1 {
+            return Err(ModelError::CommandFailed(
+                "cannot delete the last remaining column".to_owned(),
+            ));
+        }
+        if self.col_index >= table.col_widths.len() {
+            return Err(ModelError::InvalidIndex {
+                index: self.col_index,
+                len: table.col_widths.len(),
+            });
+        }
+        let prev_bounds = table.bounds;
+        let prev_dirty = table.dirty;
+
+        let w = table.col_widths.remove(self.col_index);
+        let mut removed_cells = Vec::with_capacity(table.cells.len());
+        for row in &mut table.cells {
+            if self.col_index < row.len() {
+                removed_cells.push(row.remove(self.col_index));
+            }
+        }
+        let total_w: f64 = table.col_widths.iter().sum();
+        table.bounds = Rect::new(
+            table.bounds.x0,
+            table.bounds.y0,
+            table.bounds.x0 + total_w,
+            table.bounds.y1,
+        );
+        table.dirty = true;
+        page.mark_dirty();
+
+        self.removed_width = Some(w);
+        self.removed_cells = Some(removed_cells);
+        self.previous_bounds = Some(prev_bounds);
+        self.previous_node_dirty = Some(prev_dirty);
+        self.previous_page_state = Some(prev_page_state);
+        Ok(())
+    }
+
+    fn revert(&mut self, doc: &mut Document) -> Result<(), ModelError> {
+        let page = doc
+            .page_mut(self.page_id)
+            .ok_or(ModelError::PageNotFound(self.page_id))?;
+        let node = page
+            .node_mut(self.node_id)
+            .ok_or(ModelError::NodeNotFound {
+                page_id: self.page_id,
+                node_id: self.node_id,
+            })?;
+        let SceneNode::Table(table) = node else {
+            return Err(ModelError::CommandFailed(format!(
+                "node {:?} is not a TableNode",
+                self.node_id
+            )));
+        };
+        if let Some(w) = self.removed_width.take() {
+            let idx = self.col_index.min(table.col_widths.len());
+            table.col_widths.insert(idx, w);
+        }
+        if let Some(cells) = self.removed_cells.take() {
+            for (row, cell) in table.cells.iter_mut().zip(cells) {
+                let idx = self.col_index.min(row.len());
+                row.insert(idx, cell);
+            }
+        }
+        if let Some(prev_bounds) = self.previous_bounds.take() {
+            table.bounds = prev_bounds;
+        }
+        if let Some(prev_dirty) = self.previous_node_dirty.take() {
+            table.dirty = prev_dirty;
+        }
+        if let Some(prev_state) = self.previous_page_state.take() {
+            page.state = prev_state;
+        }
+        Ok(())
+    }
+
+    fn description(&self) -> &str {
+        "Delete table column"
+    }
+}
+
+/// Updates the fill color and borders of a single cell in a [`crate::TableNode`].
+#[derive(Clone, Debug)]
+pub struct StyleTableCellCommand {
+    pub page_id: PageId,
+    pub node_id: NodeId,
+    pub row: usize,
+    pub col: usize,
+    pub new_fill: Option<Color>,
+    pub new_borders: CellBorders,
+    previous_fill: Option<Option<Color>>,
+    previous_borders: Option<CellBorders>,
+    previous_node_dirty: Option<bool>,
+    previous_page_state: Option<PageState>,
+}
+
+impl StyleTableCellCommand {
+    #[must_use]
+    pub fn new(
+        page_id: PageId,
+        node_id: NodeId,
+        row: usize,
+        col: usize,
+        new_fill: Option<Color>,
+        new_borders: CellBorders,
+    ) -> Self {
+        Self {
+            page_id,
+            node_id,
+            row,
+            col,
+            new_fill,
+            new_borders,
+            previous_fill: None,
+            previous_borders: None,
+            previous_node_dirty: None,
+            previous_page_state: None,
+        }
+    }
+}
+
+impl EditCommand for StyleTableCellCommand {
+    fn apply(&mut self, doc: &mut Document) -> Result<(), ModelError> {
+        let page = doc
+            .page_mut(self.page_id)
+            .ok_or(ModelError::PageNotFound(self.page_id))?;
+        let prev_page_state = page.state;
+        let node = page
+            .node_mut(self.node_id)
+            .ok_or(ModelError::NodeNotFound {
+                page_id: self.page_id,
+                node_id: self.node_id,
+            })?;
+        let SceneNode::Table(table) = node else {
+            return Err(ModelError::CommandFailed(format!(
+                "node {:?} is not a TableNode",
+                self.node_id
+            )));
+        };
+        let rows_len = table.cells.len();
+        let row = table
+            .cells
+            .get_mut(self.row)
+            .ok_or(ModelError::InvalidIndex {
+                index: self.row,
+                len: rows_len,
+            })?;
+        let row_len = row.len();
+        let cell = row.get_mut(self.col).ok_or(ModelError::InvalidIndex {
+            index: self.col,
+            len: row_len,
+        })?;
+        let prev_fill = cell.fill;
+        let prev_borders = cell.borders.clone();
+        let prev_dirty = table.dirty;
+
+        cell.fill = self.new_fill;
+        cell.borders = self.new_borders.clone();
+        table.dirty = true;
+        page.mark_dirty();
+
+        self.previous_fill = Some(prev_fill);
+        self.previous_borders = Some(prev_borders);
+        self.previous_node_dirty = Some(prev_dirty);
+        self.previous_page_state = Some(prev_page_state);
+        Ok(())
+    }
+
+    fn revert(&mut self, doc: &mut Document) -> Result<(), ModelError> {
+        let page = doc
+            .page_mut(self.page_id)
+            .ok_or(ModelError::PageNotFound(self.page_id))?;
+        let node = page
+            .node_mut(self.node_id)
+            .ok_or(ModelError::NodeNotFound {
+                page_id: self.page_id,
+                node_id: self.node_id,
+            })?;
+        let SceneNode::Table(table) = node else {
+            return Err(ModelError::CommandFailed(format!(
+                "node {:?} is not a TableNode",
+                self.node_id
+            )));
+        };
+        if let Some(row) = table.cells.get_mut(self.row)
+            && let Some(cell) = row.get_mut(self.col)
+        {
+            if let Some(prev_fill) = self.previous_fill.take() {
+                cell.fill = prev_fill;
+            }
+            if let Some(prev_borders) = self.previous_borders.take() {
+                cell.borders = prev_borders;
+            }
+        }
+        if let Some(prev_dirty) = self.previous_node_dirty.take() {
+            table.dirty = prev_dirty;
+        }
+        if let Some(prev_state) = self.previous_page_state.take() {
+            page.state = prev_state;
+        }
+        Ok(())
+    }
+
+    fn description(&self) -> &str {
+        "Style table cell"
+    }
+}
+
+/// Replaces a single [`AnchorPoint`] inside a [`crate::VectorPathNode`] subpath.
+#[derive(Clone, Debug)]
+pub struct EditBezierPointCommand {
+    pub page_id: PageId,
+    pub node_id: NodeId,
+    pub subpath_index: usize,
+    pub point_index: usize,
+    pub new_point: AnchorPoint,
+    previous_point: Option<AnchorPoint>,
+    previous_node_dirty: Option<bool>,
+    previous_page_state: Option<PageState>,
+}
+
+impl EditBezierPointCommand {
+    #[must_use]
+    pub fn new(
+        page_id: PageId,
+        node_id: NodeId,
+        subpath_index: usize,
+        point_index: usize,
+        new_point: AnchorPoint,
+    ) -> Self {
+        Self {
+            page_id,
+            node_id,
+            subpath_index,
+            point_index,
+            new_point,
+            previous_point: None,
+            previous_node_dirty: None,
+            previous_page_state: None,
+        }
+    }
+}
+
+impl EditCommand for EditBezierPointCommand {
+    fn apply(&mut self, doc: &mut Document) -> Result<(), ModelError> {
+        let page = doc
+            .page_mut(self.page_id)
+            .ok_or(ModelError::PageNotFound(self.page_id))?;
+        let prev_page_state = page.state;
+        let node = page
+            .node_mut(self.node_id)
+            .ok_or(ModelError::NodeNotFound {
+                page_id: self.page_id,
+                node_id: self.node_id,
+            })?;
+        let SceneNode::VectorPath(path) = node else {
+            return Err(ModelError::CommandFailed(format!(
+                "node {:?} is not a VectorPathNode",
+                self.node_id
+            )));
+        };
+        let sp_len = path.subpaths.len();
+        let sp = path
+            .subpaths
+            .get_mut(self.subpath_index)
+            .ok_or(ModelError::InvalidIndex {
+                index: self.subpath_index,
+                len: sp_len,
+            })?;
+        let pt_len = sp.points.len();
+        let pt = sp
+            .points
+            .get_mut(self.point_index)
+            .ok_or(ModelError::InvalidIndex {
+                index: self.point_index,
+                len: pt_len,
+            })?;
+
+        let prev_point = *pt;
+        let prev_dirty = path.dirty;
+
+        *pt = self.new_point;
+        path.dirty = true;
+        page.mark_dirty();
+
+        self.previous_point = Some(prev_point);
+        self.previous_node_dirty = Some(prev_dirty);
+        self.previous_page_state = Some(prev_page_state);
+        Ok(())
+    }
+
+    fn revert(&mut self, doc: &mut Document) -> Result<(), ModelError> {
+        let page = doc
+            .page_mut(self.page_id)
+            .ok_or(ModelError::PageNotFound(self.page_id))?;
+        let node = page
+            .node_mut(self.node_id)
+            .ok_or(ModelError::NodeNotFound {
+                page_id: self.page_id,
+                node_id: self.node_id,
+            })?;
+        let SceneNode::VectorPath(path) = node else {
+            return Err(ModelError::CommandFailed(format!(
+                "node {:?} is not a VectorPathNode",
+                self.node_id
+            )));
+        };
+        if let Some(prev_point) = self.previous_point.take()
+            && let Some(sp) = path.subpaths.get_mut(self.subpath_index)
+            && let Some(pt) = sp.points.get_mut(self.point_index)
+        {
+            *pt = prev_point;
+        }
+        if let Some(prev_dirty) = self.previous_node_dirty.take() {
+            path.dirty = prev_dirty;
+        }
+        if let Some(prev_state) = self.previous_page_state.take() {
+            page.state = prev_state;
+        }
+        Ok(())
+    }
+
+    fn description(&self) -> &str {
+        "Edit Bézier point"
+    }
+}
+
+/// Inserts an [`AnchorPoint`] into a [`crate::VectorPathNode`] subpath.
+#[derive(Clone, Debug)]
+pub struct InsertBezierPointCommand {
+    pub page_id: PageId,
+    pub node_id: NodeId,
+    pub subpath_index: usize,
+    pub insert_index: usize,
+    pub point: AnchorPoint,
+    previous_node_dirty: Option<bool>,
+    previous_page_state: Option<PageState>,
+}
+
+impl InsertBezierPointCommand {
+    #[must_use]
+    pub fn new(
+        page_id: PageId,
+        node_id: NodeId,
+        subpath_index: usize,
+        insert_index: usize,
+        point: AnchorPoint,
+    ) -> Self {
+        Self {
+            page_id,
+            node_id,
+            subpath_index,
+            insert_index,
+            point,
+            previous_node_dirty: None,
+            previous_page_state: None,
+        }
+    }
+}
+
+impl EditCommand for InsertBezierPointCommand {
+    fn apply(&mut self, doc: &mut Document) -> Result<(), ModelError> {
+        let page = doc
+            .page_mut(self.page_id)
+            .ok_or(ModelError::PageNotFound(self.page_id))?;
+        let prev_page_state = page.state;
+        let node = page
+            .node_mut(self.node_id)
+            .ok_or(ModelError::NodeNotFound {
+                page_id: self.page_id,
+                node_id: self.node_id,
+            })?;
+        let SceneNode::VectorPath(path) = node else {
+            return Err(ModelError::CommandFailed(format!(
+                "node {:?} is not a VectorPathNode",
+                self.node_id
+            )));
+        };
+        let sp_len = path.subpaths.len();
+        let sp = path
+            .subpaths
+            .get_mut(self.subpath_index)
+            .ok_or(ModelError::InvalidIndex {
+                index: self.subpath_index,
+                len: sp_len,
+            })?;
+        if self.insert_index > sp.points.len() {
+            return Err(ModelError::InvalidIndex {
+                index: self.insert_index,
+                len: sp.points.len(),
+            });
+        }
+
+        let prev_dirty = path.dirty;
+        sp.points.insert(self.insert_index, self.point);
+        path.dirty = true;
+        page.mark_dirty();
+
+        self.previous_node_dirty = Some(prev_dirty);
+        self.previous_page_state = Some(prev_page_state);
+        Ok(())
+    }
+
+    fn revert(&mut self, doc: &mut Document) -> Result<(), ModelError> {
+        let page = doc
+            .page_mut(self.page_id)
+            .ok_or(ModelError::PageNotFound(self.page_id))?;
+        let node = page
+            .node_mut(self.node_id)
+            .ok_or(ModelError::NodeNotFound {
+                page_id: self.page_id,
+                node_id: self.node_id,
+            })?;
+        let SceneNode::VectorPath(path) = node else {
+            return Err(ModelError::CommandFailed(format!(
+                "node {:?} is not a VectorPathNode",
+                self.node_id
+            )));
+        };
+        if let Some(sp) = path.subpaths.get_mut(self.subpath_index)
+            && self.insert_index < sp.points.len()
+        {
+            sp.points.remove(self.insert_index);
+        }
+        if let Some(prev_dirty) = self.previous_node_dirty.take() {
+            path.dirty = prev_dirty;
+        }
+        if let Some(prev_state) = self.previous_page_state.take() {
+            page.state = prev_state;
+        }
+        Ok(())
+    }
+
+    fn description(&self) -> &str {
+        "Insert Bézier point"
+    }
+}
+
+/// Deletes an [`AnchorPoint`] from a [`crate::VectorPathNode`] subpath (refuses if `< 2` points would remain).
+#[derive(Clone, Debug)]
+pub struct DeleteBezierPointCommand {
+    pub page_id: PageId,
+    pub node_id: NodeId,
+    pub subpath_index: usize,
+    pub point_index: usize,
+    removed_point: Option<AnchorPoint>,
+    previous_node_dirty: Option<bool>,
+    previous_page_state: Option<PageState>,
+}
+
+impl DeleteBezierPointCommand {
+    #[must_use]
+    pub fn new(page_id: PageId, node_id: NodeId, subpath_index: usize, point_index: usize) -> Self {
+        Self {
+            page_id,
+            node_id,
+            subpath_index,
+            point_index,
+            removed_point: None,
+            previous_node_dirty: None,
+            previous_page_state: None,
+        }
+    }
+}
+
+impl EditCommand for DeleteBezierPointCommand {
+    fn apply(&mut self, doc: &mut Document) -> Result<(), ModelError> {
+        let page = doc
+            .page_mut(self.page_id)
+            .ok_or(ModelError::PageNotFound(self.page_id))?;
+        let prev_page_state = page.state;
+        let node = page
+            .node_mut(self.node_id)
+            .ok_or(ModelError::NodeNotFound {
+                page_id: self.page_id,
+                node_id: self.node_id,
+            })?;
+        let SceneNode::VectorPath(path) = node else {
+            return Err(ModelError::CommandFailed(format!(
+                "node {:?} is not a VectorPathNode",
+                self.node_id
+            )));
+        };
+        let sp_len = path.subpaths.len();
+        let sp = path
+            .subpaths
+            .get_mut(self.subpath_index)
+            .ok_or(ModelError::InvalidIndex {
+                index: self.subpath_index,
+                len: sp_len,
+            })?;
+        if sp.points.len() <= 2 {
+            return Err(ModelError::CommandFailed(
+                "cannot delete point: subpath must have at least 2 anchor points".to_owned(),
+            ));
+        }
+        if self.point_index >= sp.points.len() {
+            return Err(ModelError::InvalidIndex {
+                index: self.point_index,
+                len: sp.points.len(),
+            });
+        }
+
+        let prev_dirty = path.dirty;
+        let removed = sp.points.remove(self.point_index);
+        path.dirty = true;
+        page.mark_dirty();
+
+        self.removed_point = Some(removed);
+        self.previous_node_dirty = Some(prev_dirty);
+        self.previous_page_state = Some(prev_page_state);
+        Ok(())
+    }
+
+    fn revert(&mut self, doc: &mut Document) -> Result<(), ModelError> {
+        let page = doc
+            .page_mut(self.page_id)
+            .ok_or(ModelError::PageNotFound(self.page_id))?;
+        let node = page
+            .node_mut(self.node_id)
+            .ok_or(ModelError::NodeNotFound {
+                page_id: self.page_id,
+                node_id: self.node_id,
+            })?;
+        let SceneNode::VectorPath(path) = node else {
+            return Err(ModelError::CommandFailed(format!(
+                "node {:?} is not a VectorPathNode",
+                self.node_id
+            )));
+        };
+        if let Some(removed) = self.removed_point.take()
+            && let Some(sp) = path.subpaths.get_mut(self.subpath_index)
+        {
+            let idx = self.point_index.min(sp.points.len());
+            sp.points.insert(idx, removed);
+        }
+        if let Some(prev_dirty) = self.previous_node_dirty.take() {
+            path.dirty = prev_dirty;
+        }
+        if let Some(prev_state) = self.previous_page_state.take() {
+            page.state = prev_state;
+        }
+        Ok(())
+    }
+
+    fn description(&self) -> &str {
+        "Delete Bézier point"
+    }
+}
+
+/// Updates fill and stroke styling on a [`crate::VectorPathNode`].
+#[derive(Clone, Debug)]
+pub struct StyleVectorCommand {
+    pub page_id: PageId,
+    pub node_id: NodeId,
+    pub new_fill: Option<Paint>,
+    pub new_stroke: Option<StrokeStyle>,
+    previous_fill: Option<Option<Paint>>,
+    previous_stroke: Option<Option<StrokeStyle>>,
+    previous_node_dirty: Option<bool>,
+    previous_page_state: Option<PageState>,
+}
+
+impl StyleVectorCommand {
+    #[must_use]
+    pub fn new(
+        page_id: PageId,
+        node_id: NodeId,
+        new_fill: Option<Paint>,
+        new_stroke: Option<StrokeStyle>,
+    ) -> Self {
+        Self {
+            page_id,
+            node_id,
+            new_fill,
+            new_stroke,
+            previous_fill: None,
+            previous_stroke: None,
+            previous_node_dirty: None,
+            previous_page_state: None,
+        }
+    }
+}
+
+impl EditCommand for StyleVectorCommand {
+    fn apply(&mut self, doc: &mut Document) -> Result<(), ModelError> {
+        let page = doc
+            .page_mut(self.page_id)
+            .ok_or(ModelError::PageNotFound(self.page_id))?;
+        let prev_page_state = page.state;
+        let node = page
+            .node_mut(self.node_id)
+            .ok_or(ModelError::NodeNotFound {
+                page_id: self.page_id,
+                node_id: self.node_id,
+            })?;
+        let SceneNode::VectorPath(path) = node else {
+            return Err(ModelError::CommandFailed(format!(
+                "node {:?} is not a VectorPathNode",
+                self.node_id
+            )));
+        };
+
+        let prev_fill = path.fill;
+        let prev_stroke = path.stroke.clone();
+        let prev_dirty = path.dirty;
+
+        path.fill = self.new_fill;
+        path.stroke = self.new_stroke.clone();
+        path.dirty = true;
+        page.mark_dirty();
+
+        self.previous_fill = Some(prev_fill);
+        self.previous_stroke = Some(prev_stroke);
+        self.previous_node_dirty = Some(prev_dirty);
+        self.previous_page_state = Some(prev_page_state);
+        Ok(())
+    }
+
+    fn revert(&mut self, doc: &mut Document) -> Result<(), ModelError> {
+        let page = doc
+            .page_mut(self.page_id)
+            .ok_or(ModelError::PageNotFound(self.page_id))?;
+        let node = page
+            .node_mut(self.node_id)
+            .ok_or(ModelError::NodeNotFound {
+                page_id: self.page_id,
+                node_id: self.node_id,
+            })?;
+        let SceneNode::VectorPath(path) = node else {
+            return Err(ModelError::CommandFailed(format!(
+                "node {:?} is not a VectorPathNode",
+                self.node_id
+            )));
+        };
+        if let Some(prev_fill) = self.previous_fill.take() {
+            path.fill = prev_fill;
+        }
+        if let Some(prev_stroke) = self.previous_stroke.take() {
+            path.stroke = prev_stroke;
+        }
+        if let Some(prev_dirty) = self.previous_node_dirty.take() {
+            path.dirty = prev_dirty;
+        }
+        if let Some(prev_state) = self.previous_page_state.take() {
+            page.state = prev_state;
+        }
+        Ok(())
+    }
+
+    fn description(&self) -> &str {
+        "Style vector path"
+    }
+}
+
+/// Moves a top-level [`SceneNode`] to a new z-order index inside a page.
+#[derive(Clone, Debug)]
+pub struct ReorderNodeZOrderCommand {
+    pub page_id: PageId,
+    pub node_id: NodeId,
+    pub new_index: usize,
+    previous_index: Option<usize>,
+    previous_page_state: Option<PageState>,
+}
+
+impl ReorderNodeZOrderCommand {
+    #[must_use]
+    pub fn new(page_id: PageId, node_id: NodeId, new_index: usize) -> Self {
+        Self {
+            page_id,
+            node_id,
+            new_index,
+            previous_index: None,
+            previous_page_state: None,
+        }
+    }
+}
+
+impl EditCommand for ReorderNodeZOrderCommand {
+    fn apply(&mut self, doc: &mut Document) -> Result<(), ModelError> {
+        let page = doc
+            .page_mut(self.page_id)
+            .ok_or(ModelError::PageNotFound(self.page_id))?;
+        let old_index = page
+            .node_index(self.node_id)
+            .ok_or(ModelError::NodeNotFound {
+                page_id: self.page_id,
+                node_id: self.node_id,
+            })?;
+        let len = page.nodes.len();
+        if self.new_index >= len {
+            return Err(ModelError::InvalidIndex {
+                index: self.new_index,
+                len,
+            });
+        }
+        let prev_state = page.state;
+        let node = page.nodes.remove(old_index);
+        page.nodes.insert(self.new_index, node);
+        page.mark_dirty();
+
+        self.previous_index = Some(old_index);
+        self.previous_page_state = Some(prev_state);
+        Ok(())
+    }
+
+    fn revert(&mut self, doc: &mut Document) -> Result<(), ModelError> {
+        let page = doc
+            .page_mut(self.page_id)
+            .ok_or(ModelError::PageNotFound(self.page_id))?;
+        let old_index = self.previous_index.take().ok_or_else(|| {
+            ModelError::CommandFailed(
+                "ReorderNodeZOrderCommand cannot be reverted before apply".to_owned(),
+            )
+        })?;
+        let current_index = page
+            .node_index(self.node_id)
+            .ok_or(ModelError::NodeNotFound {
+                page_id: self.page_id,
+                node_id: self.node_id,
+            })?;
+        let node = page.nodes.remove(current_index);
+        let target = old_index.min(page.nodes.len());
+        page.nodes.insert(target, node);
+        if let Some(prev_state) = self.previous_page_state.take() {
+            page.state = prev_state;
+        }
+        Ok(())
+    }
+
+    fn description(&self) -> &str {
+        "Reorder z-order"
     }
 }
