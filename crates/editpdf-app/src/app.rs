@@ -8,12 +8,14 @@ use editpdf_export::{ExportError, PdfExporter, SaveOptions};
 use editpdf_import::{ImportError, ImportOptions};
 use editpdf_model::{
     AddNodeCommand, AnchorPoint, Color, CropImageCommand, DeleteNodeCommand, DeletePageCommand,
-    Document, EditCommand, EditableSubpath, ImageNode, ImageResource, InsertPageCommand,
-    MoveNodeCommand, NodeId, Page, PageId, PageState, Paint, Paragraph, ReflowMode,
-    ReorderPageCommand, ReplaceImageCommand, ResizeNodeCommand, RotatePageCommand, SceneNode,
-    StrokeStyle, TextBlockNode, TextRun, TextStyle, VectorPathNode,
+    Document, EditCommand, EditTextCommand, EditableSubpath, ImageNode, ImageResource,
+    InsertPageCommand, MoveNodeCommand, NodeId, Page, PageId, PageState, Paint, Paragraph,
+    ReflowMode, ReorderPageCommand, ReplaceImageCommand, ReplaceTextBatchCommand,
+    ResizeNodeCommand, RotatePageCommand, SceneNode, StrokeStyle, StyleTextCommand, TextAlign,
+    TextBlockNode, TextRun, TextStyle, VectorPathNode,
 };
 use editpdf_render::{AsyncRenderWorker, RenderRequest, RenderedTile, TileKey, render_live_layer};
+use editpdf_text::{SearchMatch, build_replace_all, find_in_document, replace_match_in_paragraphs};
 use kurbo::{Affine, Point, Rect, Shape};
 
 const THUMBNAIL_SCALE: f32 = 0.25;
@@ -24,6 +26,13 @@ const ZOOM_STEP_PERCENT: f32 = 25.0;
 const MAX_CACHED_PAGE_TEXTURES: usize = 24;
 const A4_WIDTH_PT: f64 = 595.0;
 const A4_HEIGHT_PT: f64 = 842.0;
+const FONT_FAMILIES: [&str; 5] = [
+    "Helvetica",
+    "Times New Roman",
+    "Courier New",
+    "Arial",
+    "sans-serif",
+];
 
 /// Primary ribbon tabs displayed in the top menu bar.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
@@ -90,9 +99,20 @@ enum ThumbnailAction {
     InsertBlankAfterCurrent,
 }
 
+/// Active in-place text editing session over a [`TextBlockNode`].
+#[derive(Debug, Clone)]
+struct TextEditSession {
+    page_id: PageId,
+    node_id: NodeId,
+    buffer: String,
+    original_text: String,
+    request_focus: bool,
+}
+
 /// Deferred inspector action emitted from the right inspector panel.
 enum InspectorAction {
     SelectNode(NodeId),
+    StartEditText(PageId, NodeId),
     ApplyScale { scale_x: f64, scale_y: f64 },
     DeleteSelected,
     ReplaceSelectedImage,
@@ -128,6 +148,15 @@ pub struct EditPdfApp {
     scale_x_input: f64,
     scale_y_input: f64,
     drag_state: Option<DragState>,
+    editing_text: Option<TextEditSession>,
+
+    search_open: bool,
+    search_show_replace: bool,
+    search_query: String,
+    search_replace: String,
+    search_case_sensitive: bool,
+    search_matches: Vec<SearchMatch>,
+    search_active_index: usize,
 
     render_worker: Option<AsyncRenderWorker>,
     thumbnail_textures: HashMap<PageId, egui::TextureHandle>,
@@ -160,6 +189,14 @@ impl Default for EditPdfApp {
             scale_x_input: 1.0,
             scale_y_input: 1.0,
             drag_state: None,
+            editing_text: None,
+            search_open: false,
+            search_show_replace: false,
+            search_query: String::new(),
+            search_replace: String::new(),
+            search_case_sensitive: false,
+            search_matches: Vec::new(),
+            search_active_index: 0,
             render_worker: None,
             thumbnail_textures: HashMap::new(),
             page_textures: HashMap::new(),
@@ -252,6 +289,9 @@ impl EditPdfApp {
         self.rendered_live_overlay_key = None;
         self.live_overlay_version = self.live_overlay_version.wrapping_add(1);
         self.drag_state = None;
+        self.editing_text = None;
+        self.search_matches.clear();
+        self.search_active_index = 0;
         self.pending_save_path = None;
         self.selected_node = None;
         self.scale_x_input = 1.0;
@@ -331,6 +371,16 @@ impl EditPdfApp {
                 self.selected_node = None;
             }
         }
+
+        if let Some(session) = self.editing_text.as_ref() {
+            let exists = doc
+                .page(session.page_id)
+                .and_then(|p| p.node(session.node_id))
+                .is_some_and(|n| matches!(n, SceneNode::TextBlock(_)));
+            if !exists {
+                self.editing_text = None;
+            }
+        }
     }
 
     fn execute_command(
@@ -372,8 +422,12 @@ impl EditPdfApp {
         match doc.undo() {
             Ok(()) => {
                 self.drag_state = None;
+                self.editing_text = None;
                 self.sync_page_and_selection_bounds();
                 self.refresh_all_render_caches();
+                if self.search_open && !self.search_query.is_empty() {
+                    self.run_search();
+                }
                 self.status_message = String::from("Operazione annullata (Undo)");
             }
             Err(err) => {
@@ -390,8 +444,12 @@ impl EditPdfApp {
         match doc.redo() {
             Ok(()) => {
                 self.drag_state = None;
+                self.editing_text = None;
                 self.sync_page_and_selection_bounds();
                 self.refresh_all_render_caches();
+                if self.search_open && !self.search_query.is_empty() {
+                    self.run_search();
+                }
                 self.status_message = String::from("Operazione ripetuta (Redo)");
             }
             Err(err) => {
@@ -812,6 +870,222 @@ impl EditPdfApp {
         ) {
             self.selected_node = None;
             self.drag_state = None;
+            if self
+                .editing_text
+                .as_ref()
+                .is_some_and(|s| s.node_id == node_id)
+            {
+                self.editing_text = None;
+            }
+        }
+    }
+
+    fn begin_text_edit(&mut self, page_id: PageId, node_id: NodeId) {
+        let Some(text) = self
+            .document
+            .as_ref()
+            .and_then(|d| d.page(page_id))
+            .and_then(|p| p.node(node_id))
+            .and_then(|n| match n {
+                SceneNode::TextBlock(tb) => Some(text_block_plain_text(tb)),
+                _ => None,
+            })
+        else {
+            return;
+        };
+
+        self.selected_node = Some(node_id);
+        self.drag_state = None;
+        self.editing_text = Some(TextEditSession {
+            page_id,
+            node_id,
+            buffer: text.clone(),
+            original_text: text,
+            request_focus: true,
+        });
+        self.invalidate_live_overlay();
+    }
+
+    fn commit_text_edit(&mut self) {
+        let Some(session) = self.editing_text.take() else {
+            return;
+        };
+        if session.buffer == session.original_text {
+            return;
+        }
+
+        let Some(existing) = self
+            .document
+            .as_ref()
+            .and_then(|d| d.page(session.page_id))
+            .and_then(|p| p.node(session.node_id))
+            .and_then(|n| match n {
+                SceneNode::TextBlock(tb) => Some(tb.paragraphs.clone()),
+                _ => None,
+            })
+        else {
+            return;
+        };
+
+        let new_paragraphs = rebuild_paragraphs_from_buffer(&existing, &session.buffer);
+        if self.execute_command(
+            Box::new(EditTextCommand::new(
+                session.page_id,
+                session.node_id,
+                new_paragraphs,
+            )),
+            false,
+            Some("Testo modificato"),
+        ) && self.search_open
+            && !self.search_query.is_empty()
+        {
+            self.run_search();
+        }
+    }
+
+    fn cancel_text_edit(&mut self) {
+        self.editing_text = None;
+        self.status_message = String::from("Modifica testo annullata");
+    }
+
+    fn active_text_style_and_target(&self) -> Option<(PageId, NodeId, TextStyle, TextAlign)> {
+        let (page_id, node_id) = if let Some(session) = self.editing_text.as_ref() {
+            (session.page_id, session.node_id)
+        } else {
+            let page_index = self.active_page_index()?;
+            let page_id = self.document.as_ref()?.pages.get(page_index)?.id;
+            let node_id = self.selected_node?;
+            (page_id, node_id)
+        };
+
+        let node = self.document.as_ref()?.page(page_id)?.node(node_id)?;
+        let SceneNode::TextBlock(tb) = node else {
+            return None;
+        };
+        let first_para = tb.paragraphs.first();
+        let style = first_para
+            .and_then(|p| p.runs.first())
+            .map(|r| r.style.clone())
+            .unwrap_or_default();
+        let align = first_para.map_or(TextAlign::Left, |p| p.alignment);
+        Some((page_id, node_id, style, align))
+    }
+
+    fn ensure_all_scene_graphs_extracted(&mut self) {
+        let page_count = self.document.as_ref().map_or(0, |d| d.pages.len());
+        for idx in 0..page_count {
+            self.ensure_scene_graph_extracted(idx);
+        }
+    }
+
+    fn run_search(&mut self) {
+        if self.search_query.is_empty() {
+            self.search_matches.clear();
+            self.search_active_index = 0;
+            return;
+        }
+        self.ensure_all_scene_graphs_extracted();
+
+        let Some(doc) = self.document.as_ref() else {
+            self.search_matches.clear();
+            self.search_active_index = 0;
+            return;
+        };
+
+        let matches = find_in_document(doc, &self.search_query, self.search_case_sensitive);
+        let count = matches.len();
+        self.search_matches = matches;
+        if count == 0 {
+            self.search_active_index = 0;
+            self.status_message = format!("0 risultati per \"{}\"", self.search_query);
+        } else {
+            self.search_active_index = self.search_active_index.min(count - 1);
+            self.status_message = format!("{count} risultati per \"{}\"", self.search_query);
+        }
+    }
+
+    fn navigate_search_match(&mut self, index: usize) {
+        let Some(m) = self.search_matches.get(index).cloned() else {
+            return;
+        };
+        self.search_active_index = index;
+        self.select_page(m.page_index + 1);
+        self.selected_node = Some(m.node_id);
+        self.invalidate_live_overlay();
+    }
+
+    fn replace_active_match(&mut self) {
+        let Some(m) = self.search_matches.get(self.search_active_index).cloned() else {
+            return;
+        };
+        let Some(existing_paragraphs) = self
+            .document
+            .as_ref()
+            .and_then(|d| d.page(m.page_id))
+            .and_then(|p| p.node(m.node_id))
+            .and_then(|n| match n {
+                SceneNode::TextBlock(tb) => Some(tb.paragraphs.clone()),
+                _ => None,
+            })
+        else {
+            return;
+        };
+
+        let Some(updated_paragraphs) = replace_match_in_paragraphs(
+            &existing_paragraphs,
+            m.paragraph_index,
+            m.byte_range.clone(),
+            &self.search_replace,
+        ) else {
+            return;
+        };
+
+        if self.execute_command(
+            Box::new(EditTextCommand::new(
+                m.page_id,
+                m.node_id,
+                updated_paragraphs,
+            )),
+            false,
+            Some("Occorrenza sostituita"),
+        ) {
+            self.run_search();
+            self.status_message = String::from("Occorrenza sostituita");
+        }
+    }
+
+    fn replace_all_matches(&mut self) {
+        if self.search_query.is_empty() {
+            return;
+        }
+        self.ensure_all_scene_graphs_extracted();
+
+        let replacements = {
+            let Some(doc) = self.document.as_ref() else {
+                return;
+            };
+            build_replace_all(
+                doc,
+                &self.search_query,
+                &self.search_replace,
+                self.search_case_sensitive,
+            )
+        };
+
+        if replacements.is_empty() {
+            self.status_message = String::from("Nessuna occorrenza da sostituire");
+            return;
+        }
+
+        let node_count = replacements.len();
+        let msg = format!("Sostituito in {node_count} blocchi di testo");
+        if self.execute_command(
+            Box::new(ReplaceTextBatchCommand::new(replacements)),
+            false,
+            Some(&msg),
+        ) {
+            self.run_search();
+            self.status_message = msg;
         }
     }
 
@@ -819,7 +1093,26 @@ impl EditPdfApp {
         if self.document.is_none() || self.pending_password_pdf.is_some() {
             return;
         }
-        if ctx.egui_wants_keyboard_input() {
+
+        let (find_pressed, replace_pressed) = ctx.input(|i| {
+            let cmd = i.modifiers.ctrl || i.modifiers.command;
+            let find = cmd && !i.modifiers.shift && i.key_pressed(egui::Key::F);
+            let replace = cmd && !i.modifiers.shift && i.key_pressed(egui::Key::H);
+            (find, replace)
+        });
+
+        if find_pressed {
+            self.search_open = true;
+            self.search_show_replace = false;
+            return;
+        }
+        if replace_pressed {
+            self.search_open = true;
+            self.search_show_replace = true;
+            return;
+        }
+
+        if ctx.egui_wants_keyboard_input() || self.editing_text.is_some() {
             return;
         }
 
@@ -1078,6 +1371,7 @@ impl EditPdfApp {
         self.current_page = clamped;
         self.selected_node = None;
         self.drag_state = None;
+        self.editing_text = None;
         self.invalidate_live_overlay();
         self.request_active_page_render();
         if self.inspector_mode {
@@ -1261,6 +1555,13 @@ impl EditPdfApp {
         let mut zoom_delta: Option<f32> = None;
         let mut zoom_exact: Option<f32> = None;
         let mut do_toggle_inspector = false;
+        let mut pending_style: Option<(PageId, NodeId, TextStyle, Option<TextAlign>)> = None;
+        let mut do_run_search = false;
+        let mut do_nav_match: Option<usize> = None;
+        let mut do_replace_one = false;
+        let mut do_replace_all = false;
+
+        let text_style_target = self.active_text_style_and_target();
 
         egui::Panel::top("top_ribbon_panel").show(ui, |ui| {
             ui.add_space(4.0);
@@ -1346,10 +1647,126 @@ impl EditPdfApp {
                         ui.label("Gestione documento PDF locale offline");
                     }
                     RibbonTab::Home => {
-                        let _ = ui.button("B");
-                        let _ = ui.button("I");
-                        let _ = ui.button("U");
-                        ui.label("Font / Stile paragrafo");
+                        if let Some((page_id, node_id, style, align)) = text_style_target.as_ref() {
+                            let mut next_style = style.clone();
+                            let mut next_align: Option<TextAlign> = None;
+                            let mut style_changed = false;
+
+                            egui::ComboBox::from_id_salt("ribbon_font_family")
+                                .selected_text(&next_style.font_family)
+                                .width(120.0)
+                                .show_ui(ui, |ui| {
+                                    for family in FONT_FAMILIES {
+                                        if ui
+                                            .selectable_value(
+                                                &mut next_style.font_family,
+                                                String::from(family),
+                                                family,
+                                            )
+                                            .clicked()
+                                        {
+                                            style_changed = true;
+                                        }
+                                    }
+                                });
+
+                            let size_resp = ui.add(
+                                egui::DragValue::new(&mut next_style.font_size)
+                                    .speed(0.5)
+                                    .range(6.0..=144.0)
+                                    .suffix(" pt"),
+                            );
+                            if size_resp.changed() {
+                                style_changed = true;
+                            }
+
+                            ui.separator();
+
+                            if ui
+                                .add(
+                                    egui::Button::new(egui::RichText::new("B").strong())
+                                        .selected(next_style.bold),
+                                )
+                                .on_hover_text("Grassetto")
+                                .clicked()
+                            {
+                                next_style.bold = !next_style.bold;
+                                style_changed = true;
+                            }
+                            if ui
+                                .add(
+                                    egui::Button::new(egui::RichText::new("I").italics())
+                                        .selected(next_style.italic),
+                                )
+                                .on_hover_text("Corsivo")
+                                .clicked()
+                            {
+                                next_style.italic = !next_style.italic;
+                                style_changed = true;
+                            }
+                            if ui
+                                .add(
+                                    egui::Button::new(egui::RichText::new("U").underline())
+                                        .selected(next_style.underline),
+                                )
+                                .on_hover_text("Sottolineato")
+                                .clicked()
+                            {
+                                next_style.underline = !next_style.underline;
+                                style_changed = true;
+                            }
+
+                            let mut rgba = egui::Color32::from_rgba_unmultiplied(
+                                next_style.color.r,
+                                next_style.color.g,
+                                next_style.color.b,
+                                next_style.color.a,
+                            );
+                            if ui.color_edit_button_srgba(&mut rgba).changed() {
+                                next_style.color =
+                                    Color::rgba(rgba.r(), rgba.g(), rgba.b(), rgba.a());
+                                style_changed = true;
+                            }
+
+                            ui.separator();
+
+                            for (label, target_align, tooltip) in [
+                                ("L", TextAlign::Left, "Allinea a sinistra"),
+                                ("C", TextAlign::Center, "Centra"),
+                                ("R", TextAlign::Right, "Allinea a destra"),
+                                ("J", TextAlign::Justify, "Giustifica"),
+                            ] {
+                                if ui
+                                    .add(egui::Button::new(label).selected(*align == target_align))
+                                    .on_hover_text(tooltip)
+                                    .clicked()
+                                {
+                                    next_align = Some(target_align);
+                                    style_changed = true;
+                                }
+                            }
+
+                            if style_changed {
+                                pending_style = Some((*page_id, *node_id, next_style, next_align));
+                            }
+                        } else {
+                            ui.weak("Seleziona un blocco di testo per formattare");
+                        }
+
+                        ui.separator();
+
+                        let search_btn =
+                            egui::Button::new("Trova / Sostituisci").selected(self.search_open);
+                        if ui
+                            .add_enabled(has_file, search_btn)
+                            .on_hover_text("Apri barra Trova / Sostituisci (Ctrl+F / Ctrl+H)")
+                            .clicked()
+                        {
+                            self.search_open = !self.search_open;
+                            if self.search_open {
+                                self.search_show_replace = true;
+                            }
+                        }
                     }
                     RibbonTab::Insert => {
                         if ui
@@ -1410,6 +1827,101 @@ impl EditPdfApp {
                     }
                 }
             });
+
+            if self.search_open && has_file {
+                ui.separator();
+                ui.horizontal_wrapped(|ui| {
+                    ui.label("Trova:");
+                    let query_resp = ui.add(
+                        egui::TextEdit::singleline(&mut self.search_query)
+                            .hint_text("Cerca nel documento...")
+                            .desired_width(180.0),
+                    );
+                    if query_resp.changed()
+                        || (query_resp.lost_focus()
+                            && ui.input(|i| i.key_pressed(egui::Key::Enter)))
+                    {
+                        do_run_search = true;
+                    }
+
+                    if ui
+                        .checkbox(&mut self.search_case_sensitive, "Maiusc./minusc.")
+                        .changed()
+                    {
+                        do_run_search = true;
+                    }
+
+                    if ui.button("Cerca").clicked() {
+                        do_run_search = true;
+                    }
+
+                    let total_matches = self.search_matches.len();
+                    let match_label = if total_matches == 0 {
+                        String::from("0 risultati")
+                    } else {
+                        format!(
+                            "{} di {total_matches}",
+                            self.search_active_index.min(total_matches - 1) + 1
+                        )
+                    };
+                    ui.weak(match_label);
+
+                    if ui
+                        .add_enabled(total_matches > 0, egui::Button::new("Prec."))
+                        .clicked()
+                    {
+                        let prev = if self.search_active_index == 0 {
+                            total_matches - 1
+                        } else {
+                            self.search_active_index - 1
+                        };
+                        do_nav_match = Some(prev);
+                    }
+                    if ui
+                        .add_enabled(total_matches > 0, egui::Button::new("Succ."))
+                        .clicked()
+                    {
+                        let next = (self.search_active_index + 1) % total_matches;
+                        do_nav_match = Some(next);
+                    }
+
+                    if self.search_show_replace {
+                        ui.separator();
+                        ui.label("Sostituisci:");
+                        ui.add(
+                            egui::TextEdit::singleline(&mut self.search_replace)
+                                .hint_text("Nuovo testo...")
+                                .desired_width(150.0),
+                        );
+                        if ui
+                            .add_enabled(total_matches > 0, egui::Button::new("Sostituisci"))
+                            .clicked()
+                        {
+                            do_replace_one = true;
+                        }
+                        if ui
+                            .add_enabled(
+                                !self.search_query.is_empty(),
+                                egui::Button::new("Sostituisci tutto"),
+                            )
+                            .clicked()
+                        {
+                            do_replace_all = true;
+                        }
+                    } else if ui.small_button("Sostituisci...").clicked() {
+                        self.search_show_replace = true;
+                    }
+
+                    if ui
+                        .small_button("✕")
+                        .on_hover_text("Chiudi ricerca")
+                        .clicked()
+                    {
+                        self.search_open = false;
+                    }
+                });
+            }
+
             ui.add_space(4.0);
         });
 
@@ -1451,6 +1963,25 @@ impl EditPdfApp {
         }
         if do_toggle_inspector {
             self.toggle_inspector_mode();
+        }
+        if let Some((page_id, node_id, style, align)) = pending_style {
+            self.execute_command(
+                Box::new(StyleTextCommand::new(page_id, node_id, style, align)),
+                false,
+                Some("Stile testo aggiornato"),
+            );
+        }
+        if do_run_search {
+            self.run_search();
+        }
+        if let Some(idx) = do_nav_match {
+            self.navigate_search_match(idx);
+        }
+        if do_replace_one {
+            self.replace_active_match();
+        }
+        if do_replace_all {
+            self.replace_all_matches();
         }
     }
 
@@ -1800,6 +2331,18 @@ impl EditPdfApp {
                         }
                     });
 
+                    if matches!(node, SceneNode::TextBlock(_))
+                        && let Some(page) = active_page
+                    {
+                        ui.add_space(6.0);
+                        ui.separator();
+                        ui.strong("Azioni testo");
+                        ui.add_space(4.0);
+                        if ui.button("Modifica testo").clicked() {
+                            action = Some(InspectorAction::StartEditText(page.id, node.id()));
+                        }
+                    }
+
                     if let SceneNode::Image(img_node) = node {
                         ui.add_space(6.0);
                         ui.separator();
@@ -1875,6 +2418,9 @@ impl EditPdfApp {
                     self.selected_node = Some(node_id);
                     self.invalidate_live_overlay();
                 }
+                InspectorAction::StartEditText(page_id, node_id) => {
+                    self.begin_text_edit(page_id, node_id);
+                }
                 InspectorAction::ApplyScale { scale_x, scale_y } => {
                     if let (Some(page_index), Some(node_id)) =
                         (self.active_page_index(), self.selected_node)
@@ -1925,6 +2471,8 @@ impl EditPdfApp {
         let mut pending_extract_page: Option<usize> = None;
         let mut new_selected_node: Option<Option<NodeId>> = None;
         let mut pending_move: Option<(PageId, NodeId, f64, f64)> = None;
+        let mut pending_start_edit: Option<(PageId, NodeId)> = None;
+        let mut pending_editor_area: Option<(egui::Rect, f32)> = None;
 
         egui::CentralPanel::default().show(ui, |ui| {
             if self.document.is_none() {
@@ -2121,8 +2669,66 @@ impl EditPdfApp {
                         );
                     }
 
+                    // Highlight active search match node on the current page.
+                    if self.search_open
+                        && let Some(active_match) =
+                            self.search_matches.get(self.search_active_index)
+                        && active_match.page_id == page_id
+                        && let Some(bounds) =
+                            page.node(active_match.node_id).and_then(SceneNode::bounds)
+                    {
+                        let match_rect = page_rect_to_screen(bounds, media_box, page_rect);
+                        painter.rect_filled(
+                            match_rect,
+                            2.0,
+                            egui::Color32::from_rgba_unmultiplied(250, 204, 21, 55),
+                        );
+                        painter.rect_stroke(
+                            match_rect,
+                            2.0,
+                            egui::Stroke::new(2.2, egui::Color32::from_rgb(202, 138, 4)),
+                            egui::StrokeKind::Outside,
+                        );
+                    }
+
+                    // Compute overlay bounds if an in-place text edit session is active on this page.
+                    if let Some(session) = self.editing_text.as_ref()
+                        && session.page_id == page_id
+                        && let Some(node @ SceneNode::TextBlock(tb)) = page.node(session.node_id)
+                        && let Some(bounds) = node.bounds()
+                    {
+                        let screen_rect = page_rect_to_screen(bounds, media_box, page_rect);
+                        let font_size = tb
+                            .paragraphs
+                            .first()
+                            .and_then(|p| p.runs.first())
+                            .map_or(12.0_f32, |r| r.style.font_size);
+                        pending_editor_area = Some((screen_rect, font_size));
+                    }
+
+                    // Double-click a TextBlockNode to begin in-place editing.
+                    if response.double_clicked()
+                        && let Some(pointer_pos) = response.interact_pointer_pos()
+                    {
+                        if page_is_pristine {
+                            pending_extract_page = Some(page_index);
+                        }
+                        let hit_text = page.nodes.iter().rev().find_map(|node| {
+                            let SceneNode::TextBlock(tb) = node else {
+                                return None;
+                            };
+                            let bounds = node.bounds()?;
+                            let screen_rect = page_rect_to_screen(bounds, media_box, page_rect);
+                            screen_rect.contains(pointer_pos).then_some(tb.id)
+                        });
+                        if let Some(node_id) = hit_text {
+                            pending_start_edit = Some((page_id, node_id));
+                        }
+                    }
+
                     // Click to select (extracting scene graph automatically on demand).
-                    if response.clicked()
+                    if self.editing_text.is_none()
+                        && response.clicked()
                         && let Some(pointer_pos) = response.interact_pointer_pos()
                     {
                         if page_is_pristine {
@@ -2137,7 +2743,8 @@ impl EditPdfApp {
                     }
 
                     // Drag-to-move interaction.
-                    if response.drag_started()
+                    if self.editing_text.is_none()
+                        && response.drag_started()
                         && let Some(start_pos) = response.interact_pointer_pos()
                     {
                         if page_is_pristine {
@@ -2236,6 +2843,75 @@ impl EditPdfApp {
                 false,
                 Some("Oggetto spostato"),
             );
+        }
+        if let Some((page_id, node_id)) = pending_start_edit {
+            self.begin_text_edit(page_id, node_id);
+        }
+
+        // Render floating in-place text editor over the active TextBlockNode.
+        if let Some((screen_rect, font_size)) = pending_editor_area {
+            let scale = self.zoom_percent / 100.0;
+            let mut commit_edit = false;
+            let mut cancel_edit = false;
+
+            if let Some(session) = self.editing_text.as_mut() {
+                let skipped_first_frame = session.request_focus;
+                let area_resp = egui::Area::new(egui::Id::unique("inplace_text_editor"))
+                    .order(egui::Order::Foreground)
+                    .fixed_pos(screen_rect.min)
+                    .show(&ctx, |ui| {
+                        egui::Frame::new()
+                            .fill(egui::Color32::WHITE)
+                            .stroke(egui::Stroke::new(2.0, egui::Color32::from_rgb(37, 99, 235)))
+                            .inner_margin(egui::Margin::same(4))
+                            .show(ui, |ui| {
+                                let text_resp = ui.add(
+                                    egui::TextEdit::multiline(&mut session.buffer)
+                                        .desired_width(screen_rect.width().max(120.0))
+                                        .font(egui::FontId::proportional(
+                                            (font_size * scale).clamp(10.0, 72.0),
+                                        )),
+                                );
+                                if session.request_focus {
+                                    text_resp.request_focus();
+                                    session.request_focus = false;
+                                }
+
+                                ui.add_space(4.0);
+                                ui.horizontal(|ui| {
+                                    if ui.button("Conferma").clicked() {
+                                        commit_edit = true;
+                                    }
+                                    if ui.button("Annulla").clicked() {
+                                        cancel_edit = true;
+                                    }
+                                });
+                            });
+                    });
+
+                if !commit_edit && !cancel_edit {
+                    let escape_pressed = ctx.input(|i| i.key_pressed(egui::Key::Escape));
+                    if escape_pressed {
+                        cancel_edit = true;
+                    } else if !skipped_first_frame {
+                        let clicked_outside = ctx.input(|i| {
+                            i.pointer.primary_clicked()
+                                && i.pointer
+                                    .interact_pos()
+                                    .is_some_and(|pos| !area_resp.response.rect.contains(pos))
+                        });
+                        if clicked_outside {
+                            commit_edit = true;
+                        }
+                    }
+                }
+            }
+
+            if cancel_edit {
+                self.cancel_text_edit();
+            } else if commit_edit {
+                self.commit_text_edit();
+            }
         }
     }
 }
@@ -2424,6 +3100,43 @@ fn parse_jpeg_dimensions(data: &[u8]) -> Option<(u32, u32)> {
         i += 2 + len;
     }
     None
+}
+
+fn text_block_plain_text(tb: &TextBlockNode) -> String {
+    let mut out = String::new();
+    for (idx, para) in tb.paragraphs.iter().enumerate() {
+        if idx > 0 {
+            out.push('\n');
+        }
+        for run in &para.runs {
+            out.push_str(&run.text);
+        }
+    }
+    out
+}
+
+fn rebuild_paragraphs_from_buffer(existing: &[Paragraph], buffer: &str) -> Vec<Paragraph> {
+    buffer
+        .split('\n')
+        .enumerate()
+        .map(|(idx, line)| {
+            let template = existing.get(idx).or_else(|| existing.last());
+            let style = template
+                .and_then(|p| p.runs.first())
+                .map(|r| r.style.clone())
+                .unwrap_or_default();
+            Paragraph {
+                runs: vec![TextRun {
+                    text: line.to_owned(),
+                    style,
+                }],
+                alignment: template.map_or(TextAlign::Left, |p| p.alignment),
+                line_height: template.map_or(1.2_f32, |p| p.line_height),
+                space_before: template.map_or(0.0_f32, |p| p.space_before),
+                space_after: template.map_or(0.0_f32, |p| p.space_after),
+            }
+        })
+        .collect()
 }
 
 fn render_node_extra_details(ui: &mut egui::Ui, node: &SceneNode, doc: &Document) {

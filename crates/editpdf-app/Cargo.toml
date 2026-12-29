@@ -12,6 +12,7 @@ workspace = true
 [dependencies]
 editpdf-model = { workspace = true }
 editpdf-import = { workspace = true }
+editpdf-text = { workspace = true }
 editpdf-render = { workspace = true }
 editpdf-export = { workspace = true }
 kurbo = { workspace = true }

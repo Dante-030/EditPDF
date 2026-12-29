@@ -1,9 +1,11 @@
 //! PDF parser, `SceneGraphBuilderDevice`, layout/table detector, and OCR extension traits.
 
+pub mod clustering;
 pub mod device;
 pub mod error;
 pub mod ocr;
 
+pub use clustering::cluster_page_nodes;
 pub use device::SceneGraphBuilderDevice;
 pub use error::ImportError;
 pub use ocr::{OcrProvider, OcrResult};
@@ -118,10 +120,12 @@ pub fn extract_page_scene_graph(
 
     interpret_page(hayro_page, &mut context, &mut device);
 
-    let (nodes, images) = device.finish_with_resources();
+    let (mut nodes, images) = device.finish_with_resources();
     for image in images {
         doc.resources.insert_image(image);
     }
+
+    cluster_page_nodes(&mut nodes);
 
     let page = &mut doc.pages[page_index];
     page.nodes = nodes;

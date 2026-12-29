@@ -11,8 +11,8 @@ pub mod vector;
 
 pub use command::{
     AddNodeCommand, CropImageCommand, DeleteNodeCommand, DeletePageCommand, EditCommand,
-    InsertPageCommand, MoveNodeCommand, ReorderPageCommand, ReplaceImageCommand, ResizeNodeCommand,
-    RotatePageCommand, UndoRedoStack,
+    EditTextCommand, InsertPageCommand, MoveNodeCommand, ReorderPageCommand, ReplaceImageCommand,
+    ReplaceTextBatchCommand, ResizeNodeCommand, RotatePageCommand, StyleTextCommand, UndoRedoStack,
 };
 pub use document::{
     Document, DocumentMetadata, FontResource, FontResourceId, ImageResource, ImageResourceId,

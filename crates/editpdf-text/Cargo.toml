@@ -6,6 +6,11 @@ license.workspace = true
 authors.workspace = true
 
 [dependencies]
+editpdf-model = { workspace = true }
+parley = { workspace = true }
+fontique = { workspace = true }
+kurbo = { workspace = true }
+subsetter = { workspace = true }
 thiserror = { workspace = true }
 tracing = { workspace = true }
 

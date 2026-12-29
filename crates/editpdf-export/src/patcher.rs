@@ -3,9 +3,11 @@ use std::path::Path;
 use std::sync::Arc;
 
 use editpdf_model::{
-    Color, Document, ImageResourceId, LineCap, LineJoin, Page, PageState, Paint, ResourceStore,
-    SceneNode, StreamOrigin, TableNode, TextBlockNode, VectorPathNode,
+    Color, Document, ImageResourceId, LineCap, LineJoin, Page, PageState, Paint, ReflowMode,
+    ResourceStore, SceneNode, StreamOrigin, TableNode, TextAlign, TextBlockNode, TextRun,
+    TextStyle, VectorPathNode,
 };
+use editpdf_text::{FallbackResolver, build_pdf_font_subset};
 use kurbo::{Affine, BezPath, PathEl, Point, Rect};
 use lopdf::content::{Content as LopdfContent, Operation};
 use lopdf::{Dictionary, Document as LopdfDocument, Object, ObjectId, Stream, dictionary};
@@ -14,8 +16,52 @@ use pdf_writer::{Content as PdfWriterContent, Name, Str};
 
 use crate::error::ExportError;
 
-/// Default PDF Type 1 font resource name registered on dirty pages that contain edited text.
+/// Standard Type 1 Helvetica family resource names registered on demand on dirty pages.
 const DEFAULT_FONT_NAME: &str = "F_EditPdf_Helv";
+const BOLD_FONT_NAME: &str = "F_EditPdf_HelvB";
+const ITALIC_FONT_NAME: &str = "F_EditPdf_HelvI";
+const BOLD_ITALIC_FONT_NAME: &str = "F_EditPdf_HelvBI";
+
+/// Mapping from embedded non-WinAnsi Unicode characters to `(pdf_font_resource_name, cid)`.
+type CidFontMap = HashMap<char, (String, u16)>;
+
+/// Standard PDF Type 1 Helvetica family variants.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+enum HelvVariant {
+    Regular,
+    Bold,
+    Italic,
+    BoldItalic,
+}
+
+impl HelvVariant {
+    const fn from_style(bold: bool, italic: bool) -> Self {
+        match (bold, italic) {
+            (false, false) => Self::Regular,
+            (true, false) => Self::Bold,
+            (false, true) => Self::Italic,
+            (true, true) => Self::BoldItalic,
+        }
+    }
+
+    const fn resource_name(self) -> &'static str {
+        match self {
+            Self::Regular => DEFAULT_FONT_NAME,
+            Self::Bold => BOLD_FONT_NAME,
+            Self::Italic => ITALIC_FONT_NAME,
+            Self::BoldItalic => BOLD_ITALIC_FONT_NAME,
+        }
+    }
+
+    const fn base_font(self) -> &'static str {
+        match self {
+            Self::Regular => "Helvetica",
+            Self::Bold => "Helvetica-Bold",
+            Self::Italic => "Helvetica-Oblique",
+            Self::BoldItalic => "Helvetica-BoldOblique",
+        }
+    }
+}
 
 /// Configuration options controlling how an edited [`Document`] is written back to PDF.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -83,10 +129,33 @@ impl SurgicalPatcher {
         &self,
         raw_stream: &[u8],
         page: &Page,
+        resources: &ResourceStore,
+        origins_to_remove: &[StreamOrigin],
+        image_names: &HashMap<ImageResourceId, String>,
+        font_name: &str,
+    ) -> Result<Vec<u8>, ExportError> {
+        let empty_cids = CidFontMap::new();
+        self.patch_content_stream_with_cids(
+            raw_stream,
+            page,
+            resources,
+            origins_to_remove,
+            image_names,
+            font_name,
+            &empty_cids,
+        )
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn patch_content_stream_with_cids(
+        &self,
+        raw_stream: &[u8],
+        page: &Page,
         _resources: &ResourceStore,
         origins_to_remove: &[StreamOrigin],
         image_names: &HashMap<ImageResourceId, String>,
         font_name: &str,
+        cid_fonts: &CidFontMap,
     ) -> Result<Vec<u8>, ExportError> {
         let mut kept_ops = Vec::new();
         let mut q_depth: usize = 0;
@@ -151,6 +220,7 @@ impl SurgicalPatcher {
                 page.media_box,
                 image_names,
                 font_name,
+                cid_fonts,
             );
         }
 
@@ -259,6 +329,7 @@ fn serialize_dirty_node(
     media_box: Rect,
     image_names: &HashMap<ImageResourceId, String>,
     font_name: &str,
+    cid_fonts: &CidFontMap,
 ) {
     match node {
         SceneNode::VectorPath(v) => {
@@ -268,7 +339,14 @@ fn serialize_dirty_node(
         }
         SceneNode::TextBlock(tb) => {
             if tb.dirty {
-                serialize_text_block(content, tb, parent_transform, media_box, font_name);
+                serialize_text_block(
+                    content,
+                    tb,
+                    parent_transform,
+                    media_box,
+                    font_name,
+                    cid_fonts,
+                );
             }
         }
         SceneNode::Image(img) => {
@@ -278,7 +356,7 @@ fn serialize_dirty_node(
         }
         SceneNode::Table(table) => {
             if table.dirty {
-                serialize_table_node(content, table, media_box, font_name);
+                serialize_table_node(content, table, media_box, font_name, cid_fonts);
             }
         }
         SceneNode::Group(group) => {
@@ -298,6 +376,7 @@ fn serialize_dirty_node(
                         media_box,
                         image_names,
                         font_name,
+                        cid_fonts,
                     );
                 }
                 content.restore_state();
@@ -310,6 +389,7 @@ fn serialize_dirty_node(
                         media_box,
                         image_names,
                         font_name,
+                        cid_fonts,
                     );
                 }
             }
@@ -324,16 +404,26 @@ fn serialize_node_force(
     media_box: Rect,
     image_names: &HashMap<ImageResourceId, String>,
     font_name: &str,
+    cid_fonts: &CidFontMap,
 ) {
     match node {
         SceneNode::VectorPath(v) => serialize_vector_path(content, v, parent_transform, media_box),
         SceneNode::TextBlock(tb) => {
-            serialize_text_block(content, tb, parent_transform, media_box, font_name);
+            serialize_text_block(
+                content,
+                tb,
+                parent_transform,
+                media_box,
+                font_name,
+                cid_fonts,
+            );
         }
         SceneNode::Image(img) => {
             serialize_image_node(content, img, parent_transform, media_box, image_names);
         }
-        SceneNode::Table(table) => serialize_table_node(content, table, media_box, font_name),
+        SceneNode::Table(table) => {
+            serialize_table_node(content, table, media_box, font_name, cid_fonts);
+        }
         SceneNode::Group(group) => {
             let combined = parent_transform * group.transform;
             content.save_state();
@@ -343,7 +433,15 @@ fn serialize_node_force(
                 content.end_path();
             }
             for child in &group.children {
-                serialize_node_force(content, child, combined, media_box, image_names, font_name);
+                serialize_node_force(
+                    content,
+                    child,
+                    combined,
+                    media_box,
+                    image_names,
+                    font_name,
+                    cid_fonts,
+                );
             }
             content.restore_state();
         }
@@ -421,55 +519,426 @@ fn serialize_vector_path(
     content.restore_state();
 }
 
+struct StyledSpan {
+    text: String,
+    style: TextStyle,
+}
+
+struct WrappedLine {
+    spans: Vec<StyledSpan>,
+    width: f32,
+    max_font_size: f32,
+    hard_break: bool,
+}
+
 fn serialize_text_block(
     content: &mut PdfWriterContent,
     node: &TextBlockNode,
     parent_transform: Affine,
     media_box: Rect,
-    font_name: &str,
+    default_font_name: &str,
+    cid_fonts: &CidFontMap,
 ) {
     let combined = parent_transform * node.transform;
     let bbox = combined.transform_rect_bbox(node.bounds);
+    let box_width = bbox.width() as f32;
+    let max_width = if node.reflow_mode == ReflowMode::AutoWrap && box_width > 0.0 {
+        Some(box_width)
+    } else {
+        None
+    };
 
     content.save_state();
 
     let mut y_cursor = bbox.y0;
     for paragraph in &node.paragraphs {
-        y_cursor += f64::from(paragraph.space_before);
+        y_cursor += f64::from(paragraph.space_before.max(0.0));
 
-        let default_font_size = paragraph
-            .runs
-            .first()
-            .map_or(12.0_f32, |r| r.style.font_size.max(1.0));
-        let default_color = paragraph
-            .runs
-            .first()
-            .map_or(Color::BLACK, |r| r.style.color);
+        let wrapped = wrap_paragraph_runs(&paragraph.runs, max_width);
+        let line_height_mult = paragraph.line_height.max(1.0);
 
-        let full_text: String = paragraph.runs.iter().map(|r| r.text.as_str()).collect();
-        let line_step = f64::from(default_font_size * paragraph.line_height.max(1.0));
+        for line in &wrapped {
+            let line_font_size = line.max_font_size.max(1.0);
+            let line_step = f64::from(line_font_size * line_height_mult);
+            let baseline_y = y_cursor + f64::from(line_font_size);
 
-        let (r, g, b) = color_to_rgb_f32(default_color);
-        content.set_fill_rgb(r, g, b);
+            let (x_start, word_spacing) = match paragraph.alignment {
+                TextAlign::Left => (bbox.x0, 0.0_f32),
+                TextAlign::Center => (
+                    bbox.x0 + f64::from(((box_width - line.width) * 0.5).max(0.0)),
+                    0.0_f32,
+                ),
+                TextAlign::Right => (
+                    bbox.x0 + f64::from((box_width - line.width).max(0.0)),
+                    0.0_f32,
+                ),
+                TextAlign::Justify => {
+                    if !line.hard_break && box_width > line.width {
+                        let space_count: usize = line
+                            .spans
+                            .iter()
+                            .map(|s| s.text.chars().filter(|&c| c == ' ').count())
+                            .sum();
+                        if space_count > 0 {
+                            (bbox.x0, (box_width - line.width) / (space_count as f32))
+                        } else {
+                            (bbox.x0, 0.0_f32)
+                        }
+                    } else {
+                        (bbox.x0, 0.0_f32)
+                    }
+                }
+            };
 
-        for line in full_text.split('\n') {
-            let baseline_y = y_cursor + f64::from(default_font_size);
-            if !line.is_empty() {
-                let encoded = encode_winansi(line);
-                let (pdf_x, pdf_y) = to_pdf_point(Point::new(bbox.x0, baseline_y), media_box);
-                content.begin_text();
-                content.set_font(Name(font_name.as_bytes()), default_font_size);
-                content.next_line(pdf_x, pdf_y);
-                content.show(Str(&encoded));
-                content.end_text();
+            let mut x_cursor = x_start;
+            for span in &line.spans {
+                if span.text.is_empty() {
+                    continue;
+                }
+                let span_font_size = span.style.font_size.max(1.0);
+                let (r, g, b) = color_to_rgb_f32(span.style.color);
+                content.set_fill_rgb(r, g, b);
+
+                let span_start_x = x_cursor;
+                let variant = HelvVariant::from_style(span.style.bold, span.style.italic);
+                let helv_name =
+                    if variant == HelvVariant::Regular && default_font_name != DEFAULT_FONT_NAME {
+                        default_font_name
+                    } else {
+                        variant.resource_name()
+                    };
+
+                emit_styled_span_text(
+                    content,
+                    &span.text,
+                    &span.style,
+                    helv_name,
+                    span_font_size,
+                    word_spacing,
+                    &mut x_cursor,
+                    baseline_y,
+                    media_box,
+                    cid_fonts,
+                );
+
+                if span.style.underline && x_cursor > span_start_x {
+                    let underline_y = baseline_y + f64::from(span_font_size) * 0.12;
+                    let (ux0, uy) = to_pdf_point(Point::new(span_start_x, underline_y), media_box);
+                    let (ux1, _) = to_pdf_point(Point::new(x_cursor, underline_y), media_box);
+                    content.set_stroke_rgb(r, g, b);
+                    content.set_line_width((span_font_size * 0.06).max(0.5));
+                    content.move_to(ux0, uy);
+                    content.line_to(ux1, uy);
+                    content.stroke();
+                }
             }
+
             y_cursor += line_step;
         }
 
-        y_cursor += f64::from(paragraph.space_after);
+        y_cursor += f64::from(paragraph.space_after.max(0.0));
     }
 
     content.restore_state();
+}
+
+#[allow(clippy::too_many_arguments)]
+fn emit_styled_span_text(
+    content: &mut PdfWriterContent,
+    text: &str,
+    style: &TextStyle,
+    helv_font_name: &str,
+    font_size: f32,
+    word_spacing: f32,
+    x_cursor: &mut f64,
+    baseline_y: f64,
+    media_box: Rect,
+    cid_fonts: &CidFontMap,
+) {
+    // Partition into contiguous WinAnsi segments and CID-font segments.
+    enum Chunk {
+        WinAnsi(String),
+        Cid {
+            font_name: String,
+            cids: Vec<u16>,
+            text: String,
+        },
+    }
+
+    let mut chunks: Vec<Chunk> = Vec::new();
+    for ch in text.chars() {
+        if !is_winansi_char(ch)
+            && let Some((cid_font_name, cid)) = cid_fonts.get(&ch)
+        {
+            match chunks.last_mut() {
+                Some(Chunk::Cid {
+                    font_name,
+                    cids,
+                    text: buf,
+                }) if font_name == cid_font_name => {
+                    cids.push(*cid);
+                    buf.push(ch);
+                }
+                _ => {
+                    let mut buf = String::new();
+                    buf.push(ch);
+                    chunks.push(Chunk::Cid {
+                        font_name: cid_font_name.clone(),
+                        cids: vec![*cid],
+                        text: buf,
+                    });
+                }
+            }
+            continue;
+        }
+
+        match chunks.last_mut() {
+            Some(Chunk::WinAnsi(buf)) => buf.push(ch),
+            _ => {
+                let mut buf = String::new();
+                buf.push(ch);
+                chunks.push(Chunk::WinAnsi(buf));
+            }
+        }
+    }
+
+    for chunk in chunks {
+        match chunk {
+            Chunk::WinAnsi(seg) => {
+                let encoded = encode_winansi(&seg);
+                let (pdf_x, pdf_y) = to_pdf_point(Point::new(*x_cursor, baseline_y), media_box);
+                content.begin_text();
+                content.set_font(Name(helv_font_name.as_bytes()), font_size);
+                if style.letter_spacing.abs() > 1e-4 {
+                    content.set_char_spacing(style.letter_spacing);
+                }
+                if word_spacing.abs() > 1e-4 {
+                    content.set_word_spacing(word_spacing);
+                }
+                content.next_line(pdf_x, pdf_y);
+                content.show(Str(&encoded));
+                if word_spacing.abs() > 1e-4 {
+                    content.set_word_spacing(0.0);
+                }
+                if style.letter_spacing.abs() > 1e-4 {
+                    content.set_char_spacing(0.0);
+                }
+                content.end_text();
+
+                let space_count = seg.chars().filter(|&c| c == ' ').count() as f32;
+                let width = measure_text_width(&seg, style) + word_spacing * space_count;
+                *x_cursor += f64::from(width);
+            }
+            Chunk::Cid {
+                font_name,
+                cids,
+                text: seg,
+            } => {
+                let mut bytes = Vec::with_capacity(cids.len() * 2);
+                for cid in cids {
+                    bytes.extend_from_slice(&cid.to_be_bytes());
+                }
+                let (pdf_x, pdf_y) = to_pdf_point(Point::new(*x_cursor, baseline_y), media_box);
+                content.begin_text();
+                content.set_font(Name(font_name.as_bytes()), font_size);
+                if style.letter_spacing.abs() > 1e-4 {
+                    content.set_char_spacing(style.letter_spacing);
+                }
+                content.next_line(pdf_x, pdf_y);
+                content.show(Str(&bytes));
+                if style.letter_spacing.abs() > 1e-4 {
+                    content.set_char_spacing(0.0);
+                }
+                content.end_text();
+
+                let width = measure_text_width(&seg, style);
+                *x_cursor += f64::from(width);
+            }
+        }
+    }
+}
+
+fn wrap_paragraph_runs(runs: &[TextRun], max_width: Option<f32>) -> Vec<WrappedLine> {
+    let default_size = runs
+        .first()
+        .map_or(12.0_f32, |r| r.style.font_size.max(1.0));
+    if runs.is_empty() {
+        return vec![WrappedLine {
+            spans: Vec::new(),
+            width: 0.0,
+            max_font_size: default_size,
+            hard_break: true,
+        }];
+    }
+
+    // First split into logical lines on explicit '\n'.
+    let mut logical_lines: Vec<Vec<StyledSpan>> = vec![Vec::new()];
+    for run in runs {
+        let mut first = true;
+        for part in run.text.split('\n') {
+            if !first {
+                logical_lines.push(Vec::new());
+            }
+            first = false;
+            if !part.is_empty() {
+                push_merged_span(
+                    logical_lines.last_mut().expect("non-empty"),
+                    part,
+                    &run.style,
+                );
+            }
+        }
+    }
+
+    let mut out = Vec::new();
+    for logical_spans in logical_lines {
+        if logical_spans.is_empty() {
+            out.push(WrappedLine {
+                spans: Vec::new(),
+                width: 0.0,
+                max_font_size: default_size,
+                hard_break: true,
+            });
+            continue;
+        }
+
+        let Some(limit) = max_width else {
+            let width = logical_spans
+                .iter()
+                .map(|s| measure_text_width(&s.text, &s.style))
+                .sum();
+            let max_font_size = logical_spans
+                .iter()
+                .map(|s| s.style.font_size.max(1.0))
+                .fold(default_size, f32::max);
+            out.push(WrappedLine {
+                spans: logical_spans,
+                width,
+                max_font_size,
+                hard_break: true,
+            });
+            continue;
+        };
+
+        let mut cur_spans: Vec<StyledSpan> = Vec::new();
+        let mut cur_width = 0.0_f32;
+        let mut cur_max_size = default_size;
+
+        for span in &logical_spans {
+            for token in tokenize_words(&span.text) {
+                let tok_width = measure_text_width(token, &span.style);
+                let is_space = token.chars().all(|c| c == ' ' || c == '\t');
+
+                if !cur_spans.is_empty() && !is_space && cur_width + tok_width > limit {
+                    trim_trailing_spaces(&mut cur_spans, &mut cur_width);
+                    out.push(WrappedLine {
+                        spans: cur_spans,
+                        width: cur_width,
+                        max_font_size: cur_max_size,
+                        hard_break: false,
+                    });
+                    cur_spans = Vec::new();
+                    cur_width = 0.0;
+                    cur_max_size = span.style.font_size.max(1.0);
+                }
+
+                // Skip leading spaces on a wrapped continuation line.
+                if cur_spans.is_empty() && is_space && !out.is_empty() {
+                    continue;
+                }
+
+                push_merged_span(&mut cur_spans, token, &span.style);
+                cur_width += tok_width;
+                cur_max_size = cur_max_size.max(span.style.font_size.max(1.0));
+            }
+        }
+
+        out.push(WrappedLine {
+            spans: cur_spans,
+            width: cur_width,
+            max_font_size: cur_max_size,
+            hard_break: true,
+        });
+    }
+
+    out
+}
+
+fn push_merged_span(spans: &mut Vec<StyledSpan>, text: &str, style: &TextStyle) {
+    if let Some(last) = spans.last_mut()
+        && last.style == *style
+    {
+        last.text.push_str(text);
+        return;
+    }
+    spans.push(StyledSpan {
+        text: text.to_string(),
+        style: style.clone(),
+    });
+}
+
+fn trim_trailing_spaces(spans: &mut Vec<StyledSpan>, width: &mut f32) {
+    while let Some(last) = spans.last_mut() {
+        let trimmed_len = last.text.trim_end_matches([' ', '\t']).len();
+        if trimmed_len < last.text.len() {
+            let removed = &last.text[trimmed_len..];
+            *width = (*width - measure_text_width(removed, &last.style)).max(0.0);
+            last.text.truncate(trimmed_len);
+        }
+        if last.text.is_empty() {
+            spans.pop();
+        } else {
+            break;
+        }
+    }
+}
+
+fn tokenize_words(text: &str) -> Vec<&str> {
+    let mut tokens = Vec::new();
+    let mut start = 0;
+    let mut prev_ws: Option<bool> = None;
+
+    for (idx, ch) in text.char_indices() {
+        let is_ws = ch == ' ' || ch == '\t';
+        if let Some(was_ws) = prev_ws
+            && was_ws != is_ws
+        {
+            tokens.push(&text[start..idx]);
+            start = idx;
+        }
+        prev_ws = Some(is_ws);
+    }
+    if start < text.len() {
+        tokens.push(&text[start..]);
+    }
+    tokens
+}
+
+/// Approximate Helvetica advance width in points for `text` rendered with `style`.
+fn measure_text_width(text: &str, style: &TextStyle) -> f32 {
+    let size = style.font_size.max(1.0);
+    let bold_scale = if style.bold { 1.05 } else { 1.0 };
+    let mut width = 0.0_f32;
+    for ch in text.chars() {
+        width += char_advance_em(ch) * bold_scale * size + style.letter_spacing;
+    }
+    width.max(0.0)
+}
+
+fn char_advance_em(ch: char) -> f32 {
+    match ch {
+        ' ' | '\t' => 0.278,
+        '!' | '\'' | ',' | '.' | ':' | ';' | 'i' | 'l' | '|' | 'I' => 0.278,
+        '(' | ')' | '[' | ']' | 'f' | 'j' | 'r' | 't' => 0.333,
+        '"' | '-' | '/' | '\\' => 0.355,
+        's' | 'z' | 'c' | 'k' | 'v' | 'x' | 'y' | 'J' => 0.500,
+        'm' | 'w' => 0.778,
+        'a'..='z' | '0'..='9' | '?' | '$' => 0.556,
+        'M' | 'W' => 0.833,
+        'A'..='Z' => 0.667,
+        _ if ch.is_ascii() => 0.556,
+        _ => 0.600,
+    }
 }
 
 fn serialize_image_node(
@@ -514,6 +983,7 @@ fn serialize_table_node(
     table: &TableNode,
     media_box: Rect,
     font_name: &str,
+    cid_fonts: &CidFontMap,
 ) {
     content.save_state();
 
@@ -550,6 +1020,7 @@ fn serialize_table_node(
                 Affine::IDENTITY,
                 media_box,
                 font_name,
+                cid_fonts,
             );
             x += col_w;
         }
@@ -557,6 +1028,27 @@ fn serialize_table_node(
     }
 
     content.restore_state();
+}
+
+/// Returns `true` if `ch` can be encoded directly in WinAnsi (Windows-1252) without fallback.
+fn is_winansi_char(ch: char) -> bool {
+    matches!(
+        ch,
+        '\u{0020}'..='\u{007E}'
+            | '\u{00A0}'..='\u{00FF}'
+            | '\u{20AC}'
+            | '\u{2018}'
+            | '\u{2019}'
+            | '\u{201C}'
+            | '\u{201D}'
+            | '\u{2022}'
+            | '\u{2013}'
+            | '\u{2014}'
+            | '\u{2122}'
+            | '\t'
+            | '\n'
+            | '\r'
+    )
 }
 
 /// Converts a UTF-8 string into WinAnsi (Windows-1252) bytes for standard Type 1 fonts,
@@ -746,7 +1238,7 @@ impl PdfExporter {
 
         // Surgically patch dirty pages.
         let patcher = SurgicalPatcher::new();
-        let mut shared_helv_font_id: Option<ObjectId> = None;
+        let mut shared_helv_fonts: HashMap<HelvVariant, ObjectId> = HashMap::new();
 
         for (page, &page_obj_id) in doc.pages.iter().zip(page_obj_ids.iter()) {
             let needs_patch = page.state == PageState::Dirty
@@ -758,12 +1250,16 @@ impl PdfExporter {
             }
 
             let mut dirty_image_ids = Vec::new();
-            let mut has_dirty_text = false;
+            let mut helv_variants = HashSet::new();
+            let mut non_winansi_requests: Vec<NonWinAnsiRequest> = Vec::new();
+            let mut seen_non_winansi = HashSet::new();
             collect_dirty_requirements(
                 &page.nodes,
                 false,
                 &mut dirty_image_ids,
-                &mut has_dirty_text,
+                &mut helv_variants,
+                &mut non_winansi_requests,
+                &mut seen_non_winansi,
             );
 
             let mut image_names: HashMap<ImageResourceId, String> = HashMap::new();
@@ -789,32 +1285,39 @@ impl PdfExporter {
                 image_names.insert(img_id, name);
             }
 
-            if has_dirty_text {
-                let font_id = match shared_helv_font_id {
-                    Some(id) => id,
-                    None => {
-                        let font_dict = dictionary! {
-                            "Type" => "Font",
-                            "Subtype" => "Type1",
-                            "BaseFont" => "Helvetica",
-                            "Encoding" => "WinAnsiEncoding",
-                        };
-                        let id = target_doc.add_object(font_dict);
-                        shared_helv_font_id = Some(id);
-                        id
-                    }
-                };
-                add_font_to_page(&mut target_doc, page_obj_id, DEFAULT_FONT_NAME, font_id)?;
+            for variant in helv_variants {
+                let font_id = *shared_helv_fonts.entry(variant).or_insert_with(|| {
+                    let font_dict = dictionary! {
+                        "Type" => "Font",
+                        "Subtype" => "Type1",
+                        "BaseFont" => variant.base_font(),
+                        "Encoding" => "WinAnsiEncoding",
+                    };
+                    target_doc.add_object(font_dict)
+                });
+                add_font_to_page(
+                    &mut target_doc,
+                    page_obj_id,
+                    variant.resource_name(),
+                    font_id,
+                )?;
             }
 
+            let cid_fonts = if non_winansi_requests.is_empty() {
+                CidFontMap::new()
+            } else {
+                embed_fallback_cid_fonts(&mut target_doc, page_obj_id, &non_winansi_requests)?
+            };
+
             let raw_stream = target_doc.get_page_content(page_obj_id);
-            let patched_bytes = patcher.patch_content_stream(
+            let patched_bytes = patcher.patch_content_stream_with_cids(
                 &raw_stream,
                 page,
                 &doc.resources,
                 &page.removed_origins,
                 &image_names,
                 DEFAULT_FONT_NAME,
+                &cid_fonts,
             )?;
 
             let stream_id = target_doc.add_object(Stream::new(Dictionary::new(), patched_bytes));
@@ -1090,24 +1593,166 @@ fn clone_object_recursive(
     }
 }
 
+struct NonWinAnsiRequest {
+    ch: char,
+    preferred_family: Option<String>,
+    weight: u16,
+    italic: bool,
+}
+
+fn collect_text_block_requirements(
+    tb: &TextBlockNode,
+    helv_variants: &mut HashSet<HelvVariant>,
+    non_winansi: &mut Vec<NonWinAnsiRequest>,
+    seen_non_winansi: &mut HashSet<char>,
+) {
+    for paragraph in &tb.paragraphs {
+        for run in &paragraph.runs {
+            helv_variants.insert(HelvVariant::from_style(run.style.bold, run.style.italic));
+            for ch in run.text.chars() {
+                if !is_winansi_char(ch) && seen_non_winansi.insert(ch) {
+                    non_winansi.push(NonWinAnsiRequest {
+                        ch,
+                        preferred_family: Some(run.style.font_family.clone()),
+                        weight: if run.style.bold { 700 } else { 400 },
+                        italic: run.style.italic,
+                    });
+                }
+            }
+        }
+    }
+}
+
 fn collect_dirty_requirements(
     nodes: &[SceneNode],
     parent_dirty: bool,
     image_ids: &mut Vec<ImageResourceId>,
-    has_dirty_text: &mut bool,
+    helv_variants: &mut HashSet<HelvVariant>,
+    non_winansi: &mut Vec<NonWinAnsiRequest>,
+    seen_non_winansi: &mut HashSet<char>,
 ) {
     for node in nodes {
         let is_dirty = parent_dirty || node.is_dirty();
         match node {
             SceneNode::Image(img) if is_dirty => image_ids.push(img.image_ref),
-            SceneNode::TextBlock(_) if is_dirty => *has_dirty_text = true,
-            SceneNode::Table(_) if is_dirty => *has_dirty_text = true,
+            SceneNode::TextBlock(tb) if is_dirty => {
+                collect_text_block_requirements(tb, helv_variants, non_winansi, seen_non_winansi);
+            }
+            SceneNode::Table(table) if is_dirty => {
+                for row in &table.cells {
+                    for cell in row {
+                        collect_text_block_requirements(
+                            &cell.content,
+                            helv_variants,
+                            non_winansi,
+                            seen_non_winansi,
+                        );
+                    }
+                }
+            }
             SceneNode::Group(group) => {
-                collect_dirty_requirements(&group.children, is_dirty, image_ids, has_dirty_text);
+                collect_dirty_requirements(
+                    &group.children,
+                    is_dirty,
+                    image_ids,
+                    helv_variants,
+                    non_winansi,
+                    seen_non_winansi,
+                );
             }
             _ => {}
         }
     }
+}
+
+/// Attempts to resolve and embed compact subsetted Type0 CIDFonts (`Identity-H`) for
+/// non-WinAnsi characters on `page_obj_id`. Any character that cannot be resolved in a
+/// headless environment is silently omitted so serialization gracefully falls back to WinAnsi.
+fn embed_fallback_cid_fonts(
+    doc: &mut LopdfDocument,
+    page_obj_id: ObjectId,
+    requests: &[NonWinAnsiRequest],
+) -> Result<CidFontMap, ExportError> {
+    type FontGlyphGroup = (Arc<Vec<u8>>, Vec<(char, u16)>);
+    let mut resolver = FallbackResolver::new();
+    let mut grouped: HashMap<(String, u32), FontGlyphGroup> = HashMap::new();
+
+    for req in requests {
+        if let Ok(resolved) = resolver.resolve_char_with_data(
+            req.ch,
+            req.preferred_family.as_deref(),
+            req.weight,
+            req.italic,
+        ) {
+            let entry = grouped
+                .entry((resolved.family, resolved.face_index))
+                .or_insert_with(|| (resolved.font_data, Vec::new()));
+            entry.1.push((req.ch, resolved.glyph_id));
+        }
+    }
+
+    let mut cid_map = CidFontMap::new();
+    for (idx, ((family, face_index), (font_data, char_glyphs))) in grouped.into_iter().enumerate() {
+        let Ok(subset) = build_pdf_font_subset(&font_data, face_index, &char_glyphs, &family)
+        else {
+            continue;
+        };
+
+        let font_file_dict = dictionary! {
+            "Length1" => subset.subset_bytes.len() as i64,
+        };
+        let font_file_id = doc.add_object(Stream::new(font_file_dict, subset.subset_bytes));
+
+        let descriptor_dict = dictionary! {
+            "Type" => "FontDescriptor",
+            "FontName" => Object::Name(subset.base_font_name.as_bytes().to_vec()),
+            "Flags" => 32,
+            "FontBBox" => vec![(-500).into(), (-200).into(), 1000.into(), 900.into()],
+            "ItalicAngle" => 0,
+            "Ascent" => 800,
+            "Descent" => -200,
+            "CapHeight" => 700,
+            "StemV" => 80,
+            "FontFile2" => font_file_id,
+        };
+        let descriptor_id = doc.add_object(descriptor_dict);
+
+        let cid_font_dict = dictionary! {
+            "Type" => "Font",
+            "Subtype" => "CIDFontType2",
+            "BaseFont" => Object::Name(subset.base_font_name.as_bytes().to_vec()),
+            "CIDSystemInfo" => dictionary! {
+                "Registry" => Object::string_literal("Adobe"),
+                "Ordering" => Object::string_literal("Identity"),
+                "Supplement" => 0,
+            },
+            "FontDescriptor" => descriptor_id,
+            "DW" => 600,
+            "CIDToGIDMap" => "Identity",
+        };
+        let cid_font_id = doc.add_object(cid_font_dict);
+
+        let to_unicode_id = doc.add_object(Stream::new(Dictionary::new(), subset.to_unicode_cmap));
+
+        let type0_dict = dictionary! {
+            "Type" => "Font",
+            "Subtype" => "Type0",
+            "BaseFont" => Object::Name(subset.base_font_name.as_bytes().to_vec()),
+            "Encoding" => "Identity-H",
+            "DescendantFonts" => vec![Object::Reference(cid_font_id)],
+            "ToUnicode" => to_unicode_id,
+        };
+        let type0_id = doc.add_object(type0_dict);
+
+        let res_name = format!("F_EditPdf_CID_{idx}");
+        add_font_to_page(doc, page_obj_id, &res_name, type0_id)?;
+
+        for (ch, cid) in subset.char_to_cid {
+            cid_map.insert(ch, (res_name.clone(), cid));
+        }
+    }
+
+    Ok(cid_map)
 }
 
 fn embed_image_xobject(
@@ -1501,6 +2146,100 @@ mod tests {
         assert!(
             content_str.contains("B"),
             "filled+stroked vector path operator should be present, got:\n{content_str}"
+        );
+    }
+
+    #[test]
+    fn styled_multiline_text_export_registers_helvetica_variants_and_underlines() {
+        let mut doc = Document::new_empty();
+        let page = Page::new_blank(PageId(1), Rect::new(0.0, 0.0, 595.0, 842.0));
+        doc.pages.push(page);
+
+        let styled_node = SceneNode::TextBlock(TextBlockNode {
+            id: NodeId(1),
+            origin: None,
+            dirty: true,
+            bounds: Rect::new(72.0, 100.0, 260.0, 260.0),
+            transform: Affine::IDENTITY,
+            paragraphs: vec![
+                Paragraph {
+                    runs: vec![
+                        TextRun {
+                            text: String::from("Bold heading "),
+                            style: TextStyle {
+                                bold: true,
+                                font_size: 14.0,
+                                ..TextStyle::default()
+                            },
+                        },
+                        TextRun {
+                            text: String::from(
+                                "and italic underlined text that wraps cleanly across lines",
+                            ),
+                            style: TextStyle {
+                                italic: true,
+                                underline: true,
+                                font_size: 12.0,
+                                ..TextStyle::default()
+                            },
+                        },
+                    ],
+                    alignment: TextAlign::Right,
+                    ..Paragraph::default()
+                },
+                Paragraph {
+                    runs: vec![TextRun {
+                        text: String::from("BoldItalic summary"),
+                        style: TextStyle {
+                            bold: true,
+                            italic: true,
+                            font_size: 11.0,
+                            ..TextStyle::default()
+                        },
+                    }],
+                    alignment: TextAlign::Center,
+                    ..Paragraph::default()
+                },
+            ],
+            reflow_mode: ReflowMode::AutoWrap,
+        });
+
+        doc.execute_command(Box::new(AddNodeCommand::new(PageId(1), styled_node)))
+            .expect("add styled text block");
+
+        let exported = PdfExporter::new()
+            .export_to_bytes(&doc, &SaveOptions::default())
+            .expect("styled text export should succeed");
+
+        let reloaded = LopdfDocument::load_mem(&exported).expect("exported PDF must reload");
+        let page_ids: Vec<ObjectId> = reloaded.page_iter().collect();
+        assert_eq!(page_ids.len(), 1);
+
+        let (resources_opt, _) = reloaded
+            .get_page_resources(page_ids[0])
+            .expect("page resources");
+        let resources = resources_opt.expect("page must have /Resources");
+        let font_dict = match resources.get(b"Font").expect("page must have /Font") {
+            Object::Reference(id) => reloaded
+                .get_dictionary(*id)
+                .expect("referenced /Font dictionary must exist"),
+            Object::Dictionary(d) => d,
+            other => panic!("unexpected /Font object: {other:?}"),
+        };
+
+        assert!(font_dict.has(BOLD_FONT_NAME.as_bytes()));
+        assert!(font_dict.has(ITALIC_FONT_NAME.as_bytes()));
+        assert!(font_dict.has(BOLD_ITALIC_FONT_NAME.as_bytes()));
+
+        let content_bytes = reloaded.get_page_content(page_ids[0]);
+        let content_str = String::from_utf8_lossy(&content_bytes);
+        assert!(content_str.contains("/F_EditPdf_HelvB"));
+        assert!(content_str.contains("/F_EditPdf_HelvI"));
+        assert!(content_str.contains("/F_EditPdf_HelvBI"));
+        // Underline stroke emits move_to (`m`), line_to (`l`), and stroke (`S`).
+        assert!(
+            content_str.lines().any(|line| line.trim() == "S"),
+            "underline stroke operator 'S' should be present, got:\n{content_str}"
         );
     }
 }

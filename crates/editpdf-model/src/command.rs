@@ -5,7 +5,7 @@ use kurbo::{Affine, BezPath, Rect};
 use crate::document::{Document, ImageResourceId};
 use crate::error::ModelError;
 use crate::page::{Page, PageId, PageState, Rotation};
-use crate::scene::{NodeId, SceneNode};
+use crate::scene::{NodeId, Paragraph, SceneNode, TextAlign, TextStyle};
 
 /// An atomic, reversible edit operation on a [`Document`].
 pub trait EditCommand: Send + Sync {
@@ -955,5 +955,301 @@ impl EditCommand for CropImageCommand {
 
     fn description(&self) -> &str {
         "Crop image"
+    }
+}
+
+/// Replaces the paragraphs of a [`crate::TextBlockNode`].
+#[derive(Clone, Debug)]
+pub struct EditTextCommand {
+    pub page_id: PageId,
+    pub node_id: NodeId,
+    pub new_paragraphs: Vec<Paragraph>,
+    previous_paragraphs: Option<Vec<Paragraph>>,
+    previous_node_dirty: Option<bool>,
+    previous_page_state: Option<PageState>,
+}
+
+impl EditTextCommand {
+    /// Creates a new [`EditTextCommand`] replacing all paragraphs of `node_id` on `page_id`.
+    #[must_use]
+    pub fn new(page_id: PageId, node_id: NodeId, new_paragraphs: Vec<Paragraph>) -> Self {
+        Self {
+            page_id,
+            node_id,
+            new_paragraphs,
+            previous_paragraphs: None,
+            previous_node_dirty: None,
+            previous_page_state: None,
+        }
+    }
+}
+
+impl EditCommand for EditTextCommand {
+    fn apply(&mut self, doc: &mut Document) -> Result<(), ModelError> {
+        let page = doc
+            .page_mut(self.page_id)
+            .ok_or(ModelError::PageNotFound(self.page_id))?;
+        let prev_page_state = page.state;
+
+        let node = page
+            .node_mut(self.node_id)
+            .ok_or(ModelError::NodeNotFound {
+                page_id: self.page_id,
+                node_id: self.node_id,
+            })?;
+        let SceneNode::TextBlock(tb) = node else {
+            return Err(ModelError::CommandFailed(format!(
+                "node {:?} is not a TextBlockNode",
+                self.node_id
+            )));
+        };
+
+        let prev_paragraphs = tb.paragraphs.clone();
+        let prev_dirty = tb.dirty;
+
+        tb.paragraphs = self.new_paragraphs.clone();
+        tb.dirty = true;
+        page.mark_dirty();
+
+        self.previous_paragraphs = Some(prev_paragraphs);
+        self.previous_node_dirty = Some(prev_dirty);
+        self.previous_page_state = Some(prev_page_state);
+        Ok(())
+    }
+
+    fn revert(&mut self, doc: &mut Document) -> Result<(), ModelError> {
+        let page = doc
+            .page_mut(self.page_id)
+            .ok_or(ModelError::PageNotFound(self.page_id))?;
+        let node = page
+            .node_mut(self.node_id)
+            .ok_or(ModelError::NodeNotFound {
+                page_id: self.page_id,
+                node_id: self.node_id,
+            })?;
+        let SceneNode::TextBlock(tb) = node else {
+            return Err(ModelError::CommandFailed(format!(
+                "node {:?} is not a TextBlockNode",
+                self.node_id
+            )));
+        };
+
+        if let Some(prev_paragraphs) = self.previous_paragraphs.take() {
+            tb.paragraphs = prev_paragraphs;
+        }
+        if let Some(prev_dirty) = self.previous_node_dirty.take() {
+            tb.dirty = prev_dirty;
+        }
+        if let Some(prev_state) = self.previous_page_state.take() {
+            page.state = prev_state;
+        }
+        Ok(())
+    }
+
+    fn description(&self) -> &str {
+        "Edit text"
+    }
+}
+
+/// Applies a [`TextStyle`] (and optional [`TextAlign`]) across every run of a [`crate::TextBlockNode`].
+#[derive(Clone, Debug)]
+pub struct StyleTextCommand {
+    pub page_id: PageId,
+    pub node_id: NodeId,
+    pub new_style: TextStyle,
+    pub new_alignment: Option<TextAlign>,
+    previous_paragraphs: Option<Vec<Paragraph>>,
+    previous_node_dirty: Option<bool>,
+    previous_page_state: Option<PageState>,
+}
+
+impl StyleTextCommand {
+    /// Creates a new [`StyleTextCommand`] updating runs (and optional alignment) of `node_id`.
+    #[must_use]
+    pub fn new(
+        page_id: PageId,
+        node_id: NodeId,
+        new_style: TextStyle,
+        new_alignment: Option<TextAlign>,
+    ) -> Self {
+        Self {
+            page_id,
+            node_id,
+            new_style,
+            new_alignment,
+            previous_paragraphs: None,
+            previous_node_dirty: None,
+            previous_page_state: None,
+        }
+    }
+}
+
+impl EditCommand for StyleTextCommand {
+    fn apply(&mut self, doc: &mut Document) -> Result<(), ModelError> {
+        let page = doc
+            .page_mut(self.page_id)
+            .ok_or(ModelError::PageNotFound(self.page_id))?;
+        let prev_page_state = page.state;
+
+        let node = page
+            .node_mut(self.node_id)
+            .ok_or(ModelError::NodeNotFound {
+                page_id: self.page_id,
+                node_id: self.node_id,
+            })?;
+        let SceneNode::TextBlock(tb) = node else {
+            return Err(ModelError::CommandFailed(format!(
+                "node {:?} is not a TextBlockNode",
+                self.node_id
+            )));
+        };
+
+        let prev_paragraphs = tb.paragraphs.clone();
+        let prev_dirty = tb.dirty;
+
+        for paragraph in &mut tb.paragraphs {
+            if let Some(align) = self.new_alignment {
+                paragraph.alignment = align;
+            }
+            for run in &mut paragraph.runs {
+                run.style = self.new_style.clone();
+            }
+        }
+        tb.dirty = true;
+        page.mark_dirty();
+
+        self.previous_paragraphs = Some(prev_paragraphs);
+        self.previous_node_dirty = Some(prev_dirty);
+        self.previous_page_state = Some(prev_page_state);
+        Ok(())
+    }
+
+    fn revert(&mut self, doc: &mut Document) -> Result<(), ModelError> {
+        let page = doc
+            .page_mut(self.page_id)
+            .ok_or(ModelError::PageNotFound(self.page_id))?;
+        let node = page
+            .node_mut(self.node_id)
+            .ok_or(ModelError::NodeNotFound {
+                page_id: self.page_id,
+                node_id: self.node_id,
+            })?;
+        let SceneNode::TextBlock(tb) = node else {
+            return Err(ModelError::CommandFailed(format!(
+                "node {:?} is not a TextBlockNode",
+                self.node_id
+            )));
+        };
+
+        if let Some(prev_paragraphs) = self.previous_paragraphs.take() {
+            tb.paragraphs = prev_paragraphs;
+        }
+        if let Some(prev_dirty) = self.previous_node_dirty.take() {
+            tb.dirty = prev_dirty;
+        }
+        if let Some(prev_state) = self.previous_page_state.take() {
+            page.state = prev_state;
+        }
+        Ok(())
+    }
+
+    fn description(&self) -> &str {
+        "Style text"
+    }
+}
+
+#[derive(Clone, Debug)]
+struct SavedTextState {
+    page_id: PageId,
+    node_id: NodeId,
+    paragraphs: Vec<Paragraph>,
+    node_dirty: bool,
+    page_state: PageState,
+}
+
+/// Atomically replaces text paragraphs across one or more pages/nodes (e.g. "Replace All").
+#[derive(Clone, Debug)]
+pub struct ReplaceTextBatchCommand {
+    pub replacements: Vec<(PageId, NodeId, Vec<Paragraph>)>,
+    previous_states: Vec<SavedTextState>,
+}
+
+impl ReplaceTextBatchCommand {
+    /// Creates a new [`ReplaceTextBatchCommand`] applying all `(page_id, node_id, new_paragraphs)`
+    /// entries as a single undoable step.
+    #[must_use]
+    pub fn new(replacements: Vec<(PageId, NodeId, Vec<Paragraph>)>) -> Self {
+        Self {
+            replacements,
+            previous_states: Vec::new(),
+        }
+    }
+}
+
+impl EditCommand for ReplaceTextBatchCommand {
+    fn apply(&mut self, doc: &mut Document) -> Result<(), ModelError> {
+        let mut saved = Vec::with_capacity(self.replacements.len());
+
+        for (page_id, node_id, new_paragraphs) in &self.replacements {
+            let page = doc
+                .page_mut(*page_id)
+                .ok_or(ModelError::PageNotFound(*page_id))?;
+            let prev_page_state = page.state;
+
+            let node = page.node_mut(*node_id).ok_or(ModelError::NodeNotFound {
+                page_id: *page_id,
+                node_id: *node_id,
+            })?;
+            let SceneNode::TextBlock(tb) = node else {
+                return Err(ModelError::CommandFailed(format!(
+                    "node {node_id:?} is not a TextBlockNode"
+                )));
+            };
+
+            saved.push(SavedTextState {
+                page_id: *page_id,
+                node_id: *node_id,
+                paragraphs: tb.paragraphs.clone(),
+                node_dirty: tb.dirty,
+                page_state: prev_page_state,
+            });
+
+            tb.paragraphs = new_paragraphs.clone();
+            tb.dirty = true;
+            page.mark_dirty();
+        }
+
+        self.previous_states = saved;
+        Ok(())
+    }
+
+    fn revert(&mut self, doc: &mut Document) -> Result<(), ModelError> {
+        let saved = std::mem::take(&mut self.previous_states);
+        for state in saved.into_iter().rev() {
+            let page = doc
+                .page_mut(state.page_id)
+                .ok_or(ModelError::PageNotFound(state.page_id))?;
+            let node = page
+                .node_mut(state.node_id)
+                .ok_or(ModelError::NodeNotFound {
+                    page_id: state.page_id,
+                    node_id: state.node_id,
+                })?;
+            let SceneNode::TextBlock(tb) = node else {
+                return Err(ModelError::CommandFailed(format!(
+                    "node {:?} is not a TextBlockNode",
+                    state.node_id
+                )));
+            };
+
+            tb.paragraphs = state.paragraphs;
+            tb.dirty = state.node_dirty;
+            page.state = state.page_state;
+        }
+        Ok(())
+    }
+
+    fn description(&self) -> &str {
+        "Replace text"
     }
 }
