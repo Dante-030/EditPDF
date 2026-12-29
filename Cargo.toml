@@ -42,7 +42,7 @@ pdf-writer = "0.16"
 
 # Text, shaping & font subsetting
 parley = "0.14"
-fontique = "0.14"
+fontique = { version = "0.14", features = ["fontconfig-dlopen"] }
 subsetter = "0.2"
 
 # GUI
