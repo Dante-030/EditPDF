@@ -9,7 +9,11 @@ pub mod scene;
 pub mod table;
 pub mod vector;
 
-pub use command::{DeleteNodeCommand, EditCommand, MoveNodeCommand, UndoRedoStack};
+pub use command::{
+    AddNodeCommand, CropImageCommand, DeleteNodeCommand, DeletePageCommand, EditCommand,
+    InsertPageCommand, MoveNodeCommand, ReorderPageCommand, ReplaceImageCommand, ResizeNodeCommand,
+    RotatePageCommand, UndoRedoStack,
+};
 pub use document::{
     Document, DocumentMetadata, FontResource, FontResourceId, ImageResource, ImageResourceId,
     ResourceStore, SecurityState,
@@ -224,5 +228,265 @@ mod tests {
                 ),
             ]
         );
+    }
+
+    fn sample_multi_page_document() -> Document {
+        let mut doc = Document::new_empty();
+        for i in 0..3 {
+            let page =
+                Page::new_from_source(PageId((i + 1) as u64), i, Rect::new(0.0, 0.0, 595.0, 842.0));
+            doc.pages.push(page);
+        }
+        doc
+    }
+
+    #[test]
+    fn reorder_page_command_apply_undo_redo_and_bounds() {
+        let mut doc = sample_multi_page_document();
+
+        assert!(matches!(
+            doc.execute_command(Box::new(ReorderPageCommand::new(0, 5))),
+            Err(ModelError::InvalidIndex { index: 5, len: 3 })
+        ));
+
+        doc.execute_command(Box::new(ReorderPageCommand::new(0, 2)))
+            .expect("reorder should succeed");
+        let ids = |d: &Document| d.pages.iter().map(|p| p.id).collect::<Vec<_>>();
+        assert_eq!(ids(&doc), vec![PageId(2), PageId(3), PageId(1)]);
+
+        doc.undo().expect("undo reorder");
+        assert_eq!(ids(&doc), vec![PageId(1), PageId(2), PageId(3)]);
+
+        doc.redo().expect("redo reorder");
+        assert_eq!(ids(&doc), vec![PageId(2), PageId(3), PageId(1)]);
+    }
+
+    #[test]
+    fn rotate_page_command_apply_undo_redo() {
+        let mut doc = sample_multi_page_document();
+        assert_eq!(doc.page(PageId(2)).unwrap().state, PageState::Pristine);
+        assert_eq!(doc.page(PageId(2)).unwrap().rotation, Rotation::Deg0);
+
+        doc.execute_command(Box::new(RotatePageCommand::new(PageId(2), -1)))
+            .expect("rotate CCW should succeed");
+        assert_eq!(doc.page(PageId(2)).unwrap().rotation, Rotation::Deg270);
+        assert_eq!(doc.page(PageId(2)).unwrap().state, PageState::Dirty);
+
+        doc.undo().expect("undo rotate");
+        assert_eq!(doc.page(PageId(2)).unwrap().rotation, Rotation::Deg0);
+        assert_eq!(doc.page(PageId(2)).unwrap().state, PageState::Pristine);
+
+        doc.redo().expect("redo rotate");
+        assert_eq!(doc.page(PageId(2)).unwrap().rotation, Rotation::Deg270);
+        assert_eq!(doc.page(PageId(2)).unwrap().state, PageState::Dirty);
+    }
+
+    #[test]
+    fn insert_and_delete_page_commands_apply_undo_redo() {
+        let mut doc = sample_multi_page_document();
+        let blank = Page::new_blank(PageId(99), Rect::new(0.0, 0.0, 612.0, 792.0));
+
+        doc.execute_command(Box::new(InsertPageCommand::new(1, blank)))
+            .expect("insert page");
+        let ids = |d: &Document| d.pages.iter().map(|p| p.id).collect::<Vec<_>>();
+        assert_eq!(ids(&doc), vec![PageId(1), PageId(99), PageId(2), PageId(3)]);
+
+        doc.undo().expect("undo insert");
+        assert_eq!(ids(&doc), vec![PageId(1), PageId(2), PageId(3)]);
+
+        doc.redo().expect("redo insert");
+        assert_eq!(ids(&doc), vec![PageId(1), PageId(99), PageId(2), PageId(3)]);
+
+        doc.execute_command(Box::new(DeletePageCommand::new(1)))
+            .expect("delete page");
+        assert_eq!(ids(&doc), vec![PageId(1), PageId(2), PageId(3)]);
+
+        doc.undo().expect("undo delete");
+        assert_eq!(ids(&doc), vec![PageId(1), PageId(99), PageId(2), PageId(3)]);
+
+        doc.redo().expect("redo delete");
+        assert_eq!(ids(&doc), vec![PageId(1), PageId(2), PageId(3)]);
+    }
+
+    #[test]
+    fn add_node_command_apply_undo_redo() {
+        let mut doc = sample_document();
+        let new_node = sample_text_node(40, 30);
+
+        doc.execute_command(Box::new(AddNodeCommand::new(PageId(1), new_node)))
+            .expect("add node");
+        {
+            let page = doc.page(PageId(1)).unwrap();
+            assert_eq!(page.state, PageState::Dirty);
+            let added = page.node(NodeId(40)).expect("added node present");
+            assert!(added.is_dirty());
+        }
+
+        doc.undo().expect("undo add node");
+        {
+            let page = doc.page(PageId(1)).unwrap();
+            assert_eq!(page.state, PageState::Loaded);
+            assert!(page.node(NodeId(40)).is_none());
+        }
+
+        doc.redo().expect("redo add node");
+        {
+            let page = doc.page(PageId(1)).unwrap();
+            assert_eq!(page.state, PageState::Dirty);
+            assert!(page.node(NodeId(40)).is_some());
+        }
+    }
+
+    #[test]
+    fn resize_node_command_apply_undo_redo_and_validation() {
+        let mut doc = sample_document();
+
+        assert!(matches!(
+            doc.execute_command(Box::new(ResizeNodeCommand::new(
+                PageId(1),
+                NodeId(10),
+                0.0,
+                1.0
+            ))),
+            Err(ModelError::CommandFailed(_))
+        ));
+        assert!(matches!(
+            doc.execute_command(Box::new(ResizeNodeCommand::new(
+                PageId(1),
+                NodeId(10),
+                f64::NAN,
+                1.0
+            ))),
+            Err(ModelError::CommandFailed(_))
+        ));
+
+        let orig_bounds = doc
+            .find_node(PageId(1), NodeId(10))
+            .unwrap()
+            .bounds()
+            .unwrap();
+
+        doc.execute_command(Box::new(ResizeNodeCommand::new(
+            PageId(1),
+            NodeId(10),
+            2.0,
+            0.5,
+        )))
+        .expect("resize should succeed");
+
+        let resized_bounds = doc
+            .find_node(PageId(1), NodeId(10))
+            .unwrap()
+            .bounds()
+            .unwrap();
+        assert!((resized_bounds.x0 - orig_bounds.x0).abs() < 1e-9);
+        assert!((resized_bounds.y0 - orig_bounds.y0).abs() < 1e-9);
+        assert!((resized_bounds.width() - orig_bounds.width() * 2.0).abs() < 1e-9);
+        assert!((resized_bounds.height() - orig_bounds.height() * 0.5).abs() < 1e-9);
+        assert!(doc.find_node(PageId(1), NodeId(10)).unwrap().is_dirty());
+        assert_eq!(doc.page(PageId(1)).unwrap().state, PageState::Dirty);
+
+        doc.undo().expect("undo resize");
+        let reverted_bounds = doc
+            .find_node(PageId(1), NodeId(10))
+            .unwrap()
+            .bounds()
+            .unwrap();
+        assert!((reverted_bounds.x0 - orig_bounds.x0).abs() < 1e-9);
+        assert!((reverted_bounds.y0 - orig_bounds.y0).abs() < 1e-9);
+        assert!((reverted_bounds.width() - orig_bounds.width()).abs() < 1e-9);
+        assert!((reverted_bounds.height() - orig_bounds.height()).abs() < 1e-9);
+        assert!(!doc.find_node(PageId(1), NodeId(10)).unwrap().is_dirty());
+        assert_eq!(doc.page(PageId(1)).unwrap().state, PageState::Loaded);
+
+        doc.redo().expect("redo resize");
+        let redone_bounds = doc
+            .find_node(PageId(1), NodeId(10))
+            .unwrap()
+            .bounds()
+            .unwrap();
+        assert!((redone_bounds.width() - orig_bounds.width() * 2.0).abs() < 1e-9);
+    }
+
+    #[test]
+    fn replace_and_crop_image_commands_apply_undo_redo() {
+        let mut doc = sample_document();
+        let img_node = SceneNode::Image(ImageNode {
+            id: NodeId(50),
+            origin: None,
+            dirty: false,
+            image_ref: ImageResourceId(1),
+            transform: Affine::scale_non_uniform(100.0, 80.0),
+            clip_path: None,
+            opacity: 1.0,
+        });
+        doc.page_mut(PageId(1)).unwrap().nodes.push(img_node);
+
+        doc.execute_command(Box::new(ReplaceImageCommand::new(
+            PageId(1),
+            NodeId(50),
+            ImageResourceId(2),
+        )))
+        .expect("replace image");
+        if let SceneNode::Image(img) = doc.find_node(PageId(1), NodeId(50)).unwrap() {
+            assert_eq!(img.image_ref, ImageResourceId(2));
+            assert!(img.dirty);
+        } else {
+            panic!("expected ImageNode");
+        }
+
+        doc.undo().expect("undo replace image");
+        if let SceneNode::Image(img) = doc.find_node(PageId(1), NodeId(50)).unwrap() {
+            assert_eq!(img.image_ref, ImageResourceId(1));
+            assert!(!img.dirty);
+        } else {
+            panic!("expected ImageNode");
+        }
+        assert_eq!(doc.page(PageId(1)).unwrap().state, PageState::Loaded);
+
+        doc.redo().expect("redo replace image");
+        if let SceneNode::Image(img) = doc.find_node(PageId(1), NodeId(50)).unwrap() {
+            assert_eq!(img.image_ref, ImageResourceId(2));
+        } else {
+            panic!("expected ImageNode");
+        }
+
+        let mut clip = kurbo::BezPath::new();
+        clip.move_to(Point::new(10.0, 10.0));
+        clip.line_to(Point::new(50.0, 10.0));
+        clip.line_to(Point::new(50.0, 50.0));
+        clip.close_path();
+
+        doc.execute_command(Box::new(CropImageCommand::new(
+            PageId(1),
+            NodeId(50),
+            Some(clip.clone()),
+        )))
+        .expect("crop image");
+        if let SceneNode::Image(img) = doc.find_node(PageId(1), NodeId(50)).unwrap() {
+            assert_eq!(
+                img.clip_path.as_ref().map(|p| p.elements()),
+                Some(clip.elements())
+            );
+        } else {
+            panic!("expected ImageNode");
+        }
+
+        doc.undo().expect("undo crop image");
+        if let SceneNode::Image(img) = doc.find_node(PageId(1), NodeId(50)).unwrap() {
+            assert!(img.clip_path.is_none());
+        } else {
+            panic!("expected ImageNode");
+        }
+
+        doc.redo().expect("redo crop image");
+        if let SceneNode::Image(img) = doc.find_node(PageId(1), NodeId(50)).unwrap() {
+            assert_eq!(
+                img.clip_path.as_ref().map(|p| p.elements()),
+                Some(clip.elements())
+            );
+        } else {
+            panic!("expected ImageNode");
+        }
     }
 }

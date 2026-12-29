@@ -1,8 +1,10 @@
 use std::fmt;
 
-use crate::document::Document;
+use kurbo::{Affine, BezPath, Rect};
+
+use crate::document::{Document, ImageResourceId};
 use crate::error::ModelError;
-use crate::page::{PageId, PageState};
+use crate::page::{Page, PageId, PageState, Rotation};
 use crate::scene::{NodeId, SceneNode};
 
 /// An atomic, reversible edit operation on a [`Document`].
@@ -275,7 +277,9 @@ impl EditCommand for DeleteNodeCommand {
             .ok_or(ModelError::PageNotFound(self.page_id))?;
 
         let node = self.removed_node.take().ok_or_else(|| {
-            ModelError::CommandFailed("DeleteNodeCommand cannot be reverted before apply".to_owned())
+            ModelError::CommandFailed(
+                "DeleteNodeCommand cannot be reverted before apply".to_owned(),
+            )
         })?;
         let idx = self.removed_index.take().ok_or_else(|| {
             ModelError::CommandFailed("DeleteNodeCommand is missing its original index".to_owned())
@@ -304,5 +308,652 @@ impl EditCommand for DeleteNodeCommand {
 
     fn description(&self) -> &str {
         "Delete node"
+    }
+}
+
+/// Reorders a page from `from_index` to `to_index` in [`Document::pages`].
+#[derive(Clone, Debug)]
+pub struct ReorderPageCommand {
+    pub from_index: usize,
+    pub to_index: usize,
+}
+
+impl ReorderPageCommand {
+    /// Creates a new [`ReorderPageCommand`] moving the page at `from_index` to `to_index`.
+    #[must_use]
+    pub fn new(from_index: usize, to_index: usize) -> Self {
+        Self {
+            from_index,
+            to_index,
+        }
+    }
+}
+
+impl EditCommand for ReorderPageCommand {
+    fn apply(&mut self, doc: &mut Document) -> Result<(), ModelError> {
+        let len = doc.pages.len();
+        if self.from_index >= len {
+            return Err(ModelError::InvalidIndex {
+                index: self.from_index,
+                len,
+            });
+        }
+        if self.to_index >= len {
+            return Err(ModelError::InvalidIndex {
+                index: self.to_index,
+                len,
+            });
+        }
+        let page = doc.pages.remove(self.from_index);
+        doc.pages.insert(self.to_index, page);
+        Ok(())
+    }
+
+    fn revert(&mut self, doc: &mut Document) -> Result<(), ModelError> {
+        let len = doc.pages.len();
+        if self.to_index >= len {
+            return Err(ModelError::InvalidIndex {
+                index: self.to_index,
+                len,
+            });
+        }
+        if self.from_index >= len {
+            return Err(ModelError::InvalidIndex {
+                index: self.from_index,
+                len,
+            });
+        }
+        let page = doc.pages.remove(self.to_index);
+        doc.pages.insert(self.from_index, page);
+        Ok(())
+    }
+
+    fn description(&self) -> &str {
+        "Reorder page"
+    }
+}
+
+/// Rotates a page by `delta_quarter_turns` clockwise 90-degree increments.
+#[derive(Clone, Debug)]
+pub struct RotatePageCommand {
+    pub page_id: PageId,
+    pub delta_quarter_turns: i8,
+    previous_rotation: Option<Rotation>,
+    previous_page_state: Option<PageState>,
+}
+
+impl RotatePageCommand {
+    /// Creates a new [`RotatePageCommand`] rotating `page_id` by `delta_quarter_turns`
+    /// clockwise 90-degree turns (negative values rotate counter-clockwise).
+    #[must_use]
+    pub fn new(page_id: PageId, delta_quarter_turns: i8) -> Self {
+        Self {
+            page_id,
+            delta_quarter_turns,
+            previous_rotation: None,
+            previous_page_state: None,
+        }
+    }
+
+    fn rotate_by(rotation: Rotation, delta_quarter_turns: i8) -> Rotation {
+        let current: i16 = match rotation {
+            Rotation::Deg0 => 0,
+            Rotation::Deg90 => 1,
+            Rotation::Deg180 => 2,
+            Rotation::Deg270 => 3,
+        };
+        match (current + i16::from(delta_quarter_turns)).rem_euclid(4) {
+            0 => Rotation::Deg0,
+            1 => Rotation::Deg90,
+            2 => Rotation::Deg180,
+            _ => Rotation::Deg270,
+        }
+    }
+}
+
+impl EditCommand for RotatePageCommand {
+    fn apply(&mut self, doc: &mut Document) -> Result<(), ModelError> {
+        let page = doc
+            .page_mut(self.page_id)
+            .ok_or(ModelError::PageNotFound(self.page_id))?;
+        let prev_rotation = page.rotation;
+        let prev_state = page.state;
+
+        page.rotation = Self::rotate_by(prev_rotation, self.delta_quarter_turns);
+        page.mark_dirty();
+
+        self.previous_rotation = Some(prev_rotation);
+        self.previous_page_state = Some(prev_state);
+        Ok(())
+    }
+
+    fn revert(&mut self, doc: &mut Document) -> Result<(), ModelError> {
+        let page = doc
+            .page_mut(self.page_id)
+            .ok_or(ModelError::PageNotFound(self.page_id))?;
+        if let Some(prev_rotation) = self.previous_rotation.take() {
+            page.rotation = prev_rotation;
+        }
+        if let Some(prev_state) = self.previous_page_state.take() {
+            page.state = prev_state;
+        }
+        Ok(())
+    }
+
+    fn description(&self) -> &str {
+        "Rotate page"
+    }
+}
+
+/// Inserts a [`Page`] at `index` in [`Document::pages`].
+#[derive(Clone, Debug)]
+pub struct InsertPageCommand {
+    pub index: usize,
+    page: Option<Page>,
+}
+
+impl InsertPageCommand {
+    /// Creates a new [`InsertPageCommand`] inserting `page` at `index`.
+    #[must_use]
+    pub fn new(index: usize, page: Page) -> Self {
+        Self {
+            index,
+            page: Some(page),
+        }
+    }
+}
+
+impl EditCommand for InsertPageCommand {
+    fn apply(&mut self, doc: &mut Document) -> Result<(), ModelError> {
+        let len = doc.pages.len();
+        if self.index > len {
+            return Err(ModelError::InvalidIndex {
+                index: self.index,
+                len,
+            });
+        }
+        let page = self.page.take().ok_or_else(|| {
+            ModelError::CommandFailed("InsertPageCommand has already been applied".to_owned())
+        })?;
+        doc.pages.insert(self.index, page);
+        Ok(())
+    }
+
+    fn revert(&mut self, doc: &mut Document) -> Result<(), ModelError> {
+        let len = doc.pages.len();
+        if self.index >= len {
+            return Err(ModelError::InvalidIndex {
+                index: self.index,
+                len,
+            });
+        }
+        let page = doc.pages.remove(self.index);
+        self.page = Some(page);
+        Ok(())
+    }
+
+    fn description(&self) -> &str {
+        "Insert page"
+    }
+}
+
+/// Deletes the [`Page`] at `index` from [`Document::pages`].
+#[derive(Clone, Debug)]
+pub struct DeletePageCommand {
+    pub index: usize,
+    removed_page: Option<Page>,
+}
+
+impl DeletePageCommand {
+    /// Creates a new [`DeletePageCommand`] removing the page at `index`.
+    #[must_use]
+    pub fn new(index: usize) -> Self {
+        Self {
+            index,
+            removed_page: None,
+        }
+    }
+}
+
+impl EditCommand for DeletePageCommand {
+    fn apply(&mut self, doc: &mut Document) -> Result<(), ModelError> {
+        let len = doc.pages.len();
+        if self.index >= len {
+            return Err(ModelError::InvalidIndex {
+                index: self.index,
+                len,
+            });
+        }
+        let page = doc.pages.remove(self.index);
+        self.removed_page = Some(page);
+        Ok(())
+    }
+
+    fn revert(&mut self, doc: &mut Document) -> Result<(), ModelError> {
+        let len = doc.pages.len();
+        if self.index > len {
+            return Err(ModelError::InvalidIndex {
+                index: self.index,
+                len,
+            });
+        }
+        let page = self.removed_page.take().ok_or_else(|| {
+            ModelError::CommandFailed(
+                "DeletePageCommand cannot be reverted before apply".to_owned(),
+            )
+        })?;
+        doc.pages.insert(self.index, page);
+        Ok(())
+    }
+
+    fn description(&self) -> &str {
+        "Delete page"
+    }
+}
+
+/// Appends a new top-level [`SceneNode`] onto a page.
+#[derive(Clone, Debug)]
+pub struct AddNodeCommand {
+    pub page_id: PageId,
+    node: Option<SceneNode>,
+    added_node_id: NodeId,
+    previous_page_state: Option<PageState>,
+}
+
+impl AddNodeCommand {
+    /// Creates a new [`AddNodeCommand`] adding `node` to `page_id`.
+    #[must_use]
+    pub fn new(page_id: PageId, node: SceneNode) -> Self {
+        let added_node_id = node.id();
+        Self {
+            page_id,
+            node: Some(node),
+            added_node_id,
+            previous_page_state: None,
+        }
+    }
+}
+
+impl EditCommand for AddNodeCommand {
+    fn apply(&mut self, doc: &mut Document) -> Result<(), ModelError> {
+        let page = doc
+            .page_mut(self.page_id)
+            .ok_or(ModelError::PageNotFound(self.page_id))?;
+        let mut node = self.node.take().ok_or_else(|| {
+            ModelError::CommandFailed("AddNodeCommand has already been applied".to_owned())
+        })?;
+
+        let prev_state = page.state;
+        node.set_dirty(true);
+        page.nodes.push(node);
+        page.mark_dirty();
+
+        self.previous_page_state = Some(prev_state);
+        Ok(())
+    }
+
+    fn revert(&mut self, doc: &mut Document) -> Result<(), ModelError> {
+        let page = doc
+            .page_mut(self.page_id)
+            .ok_or(ModelError::PageNotFound(self.page_id))?;
+        let idx = page
+            .node_index(self.added_node_id)
+            .ok_or(ModelError::NodeNotFound {
+                page_id: self.page_id,
+                node_id: self.added_node_id,
+            })?;
+
+        let node = page.nodes.remove(idx);
+        self.node = Some(node);
+        if let Some(prev_state) = self.previous_page_state.take() {
+            page.state = prev_state;
+        }
+        Ok(())
+    }
+
+    fn description(&self) -> &str {
+        "Add node"
+    }
+}
+
+/// Scales a [`SceneNode`] around the top-left corner of its current bounds.
+#[derive(Clone, Debug)]
+pub struct ResizeNodeCommand {
+    pub page_id: PageId,
+    pub node_id: NodeId,
+    pub scale_x: f64,
+    pub scale_y: f64,
+    previous_transform: Option<Affine>,
+    previous_table_bounds: Option<Rect>,
+    previous_node_dirty: Option<bool>,
+    previous_page_state: Option<PageState>,
+}
+
+impl ResizeNodeCommand {
+    /// Creates a new [`ResizeNodeCommand`] scaling `node_id` on `page_id` by
+    /// `(scale_x, scale_y)` around its current bounds top-left corner.
+    #[must_use]
+    pub fn new(page_id: PageId, node_id: NodeId, scale_x: f64, scale_y: f64) -> Self {
+        Self {
+            page_id,
+            node_id,
+            scale_x,
+            scale_y,
+            previous_transform: None,
+            previous_table_bounds: None,
+            previous_node_dirty: None,
+            previous_page_state: None,
+        }
+    }
+}
+
+impl EditCommand for ResizeNodeCommand {
+    fn apply(&mut self, doc: &mut Document) -> Result<(), ModelError> {
+        if !self.scale_x.is_finite()
+            || self.scale_x == 0.0
+            || !self.scale_y.is_finite()
+            || self.scale_y == 0.0
+        {
+            return Err(ModelError::CommandFailed(
+                "ResizeNodeCommand requires finite non-zero scale factors".to_owned(),
+            ));
+        }
+
+        let page = doc
+            .page_mut(self.page_id)
+            .ok_or(ModelError::PageNotFound(self.page_id))?;
+        let prev_page_state = page.state;
+
+        let node = page
+            .node_mut(self.node_id)
+            .ok_or(ModelError::NodeNotFound {
+                page_id: self.page_id,
+                node_id: self.node_id,
+            })?;
+        let prev_dirty = node.is_dirty();
+        let (ax, ay) = node.bounds().map_or((0.0, 0.0), |b| (b.x0, b.y0));
+        let scale_around = Affine::translate((ax, ay))
+            * Affine::scale_non_uniform(self.scale_x, self.scale_y)
+            * Affine::translate((-ax, -ay));
+
+        match node {
+            SceneNode::TextBlock(n) => {
+                self.previous_transform = Some(n.transform);
+                self.previous_table_bounds = None;
+                n.transform = scale_around * n.transform;
+            }
+            SceneNode::Image(n) => {
+                self.previous_transform = Some(n.transform);
+                self.previous_table_bounds = None;
+                n.transform = scale_around * n.transform;
+            }
+            SceneNode::VectorPath(n) => {
+                self.previous_transform = Some(n.transform);
+                self.previous_table_bounds = None;
+                n.transform = scale_around * n.transform;
+            }
+            SceneNode::Group(n) => {
+                self.previous_transform = Some(n.transform);
+                self.previous_table_bounds = None;
+                n.transform = scale_around * n.transform;
+            }
+            SceneNode::Table(n) => {
+                self.previous_transform = None;
+                self.previous_table_bounds = Some(n.bounds);
+                let new_x1 = ax + (n.bounds.x1 - ax) * self.scale_x;
+                let new_y1 = ay + (n.bounds.y1 - ay) * self.scale_y;
+                n.bounds = Rect::new(
+                    ax.min(new_x1),
+                    ay.min(new_y1),
+                    ax.max(new_x1),
+                    ay.max(new_y1),
+                );
+            }
+        }
+
+        node.set_dirty(true);
+        page.mark_dirty();
+
+        self.previous_node_dirty = Some(prev_dirty);
+        self.previous_page_state = Some(prev_page_state);
+        Ok(())
+    }
+
+    fn revert(&mut self, doc: &mut Document) -> Result<(), ModelError> {
+        let page = doc
+            .page_mut(self.page_id)
+            .ok_or(ModelError::PageNotFound(self.page_id))?;
+        let node = page
+            .node_mut(self.node_id)
+            .ok_or(ModelError::NodeNotFound {
+                page_id: self.page_id,
+                node_id: self.node_id,
+            })?;
+
+        match node {
+            SceneNode::TextBlock(n) => {
+                if let Some(prev) = self.previous_transform.take() {
+                    n.transform = prev;
+                }
+            }
+            SceneNode::Image(n) => {
+                if let Some(prev) = self.previous_transform.take() {
+                    n.transform = prev;
+                }
+            }
+            SceneNode::VectorPath(n) => {
+                if let Some(prev) = self.previous_transform.take() {
+                    n.transform = prev;
+                }
+            }
+            SceneNode::Group(n) => {
+                if let Some(prev) = self.previous_transform.take() {
+                    n.transform = prev;
+                }
+            }
+            SceneNode::Table(n) => {
+                if let Some(prev) = self.previous_table_bounds.take() {
+                    n.bounds = prev;
+                }
+            }
+        }
+
+        if let Some(prev_dirty) = self.previous_node_dirty.take() {
+            node.set_dirty(prev_dirty);
+        }
+        if let Some(prev_state) = self.previous_page_state.take() {
+            page.state = prev_state;
+        }
+        Ok(())
+    }
+
+    fn description(&self) -> &str {
+        "Resize node"
+    }
+}
+
+/// Replaces the [`ImageResourceId`] referenced by an [`crate::ImageNode`].
+#[derive(Clone, Debug)]
+pub struct ReplaceImageCommand {
+    pub page_id: PageId,
+    pub node_id: NodeId,
+    pub new_image_ref: ImageResourceId,
+    previous_image_ref: Option<ImageResourceId>,
+    previous_node_dirty: Option<bool>,
+    previous_page_state: Option<PageState>,
+}
+
+impl ReplaceImageCommand {
+    /// Creates a new [`ReplaceImageCommand`] swapping `node_id`'s image resource to `new_image_ref`.
+    #[must_use]
+    pub fn new(page_id: PageId, node_id: NodeId, new_image_ref: ImageResourceId) -> Self {
+        Self {
+            page_id,
+            node_id,
+            new_image_ref,
+            previous_image_ref: None,
+            previous_node_dirty: None,
+            previous_page_state: None,
+        }
+    }
+}
+
+impl EditCommand for ReplaceImageCommand {
+    fn apply(&mut self, doc: &mut Document) -> Result<(), ModelError> {
+        let page = doc
+            .page_mut(self.page_id)
+            .ok_or(ModelError::PageNotFound(self.page_id))?;
+        let prev_page_state = page.state;
+
+        let node = page
+            .node_mut(self.node_id)
+            .ok_or(ModelError::NodeNotFound {
+                page_id: self.page_id,
+                node_id: self.node_id,
+            })?;
+        let SceneNode::Image(img) = node else {
+            return Err(ModelError::CommandFailed(format!(
+                "node {:?} is not an ImageNode",
+                self.node_id
+            )));
+        };
+
+        let prev_ref = img.image_ref;
+        let prev_dirty = img.dirty;
+
+        img.image_ref = self.new_image_ref;
+        img.dirty = true;
+        page.mark_dirty();
+
+        self.previous_image_ref = Some(prev_ref);
+        self.previous_node_dirty = Some(prev_dirty);
+        self.previous_page_state = Some(prev_page_state);
+        Ok(())
+    }
+
+    fn revert(&mut self, doc: &mut Document) -> Result<(), ModelError> {
+        let page = doc
+            .page_mut(self.page_id)
+            .ok_or(ModelError::PageNotFound(self.page_id))?;
+        let node = page
+            .node_mut(self.node_id)
+            .ok_or(ModelError::NodeNotFound {
+                page_id: self.page_id,
+                node_id: self.node_id,
+            })?;
+        let SceneNode::Image(img) = node else {
+            return Err(ModelError::CommandFailed(format!(
+                "node {:?} is not an ImageNode",
+                self.node_id
+            )));
+        };
+
+        if let Some(prev_ref) = self.previous_image_ref.take() {
+            img.image_ref = prev_ref;
+        }
+        if let Some(prev_dirty) = self.previous_node_dirty.take() {
+            img.dirty = prev_dirty;
+        }
+        if let Some(prev_state) = self.previous_page_state.take() {
+            page.state = prev_state;
+        }
+        Ok(())
+    }
+
+    fn description(&self) -> &str {
+        "Replace image"
+    }
+}
+
+/// Replaces the clipping path on an [`crate::ImageNode`].
+#[derive(Clone, Debug)]
+pub struct CropImageCommand {
+    pub page_id: PageId,
+    pub node_id: NodeId,
+    pub new_clip_path: Option<BezPath>,
+    previous_clip_path: Option<Option<BezPath>>,
+    previous_node_dirty: Option<bool>,
+    previous_page_state: Option<PageState>,
+}
+
+impl CropImageCommand {
+    /// Creates a new [`CropImageCommand`] updating `node_id`'s clip path to `new_clip_path`.
+    #[must_use]
+    pub fn new(page_id: PageId, node_id: NodeId, new_clip_path: Option<BezPath>) -> Self {
+        Self {
+            page_id,
+            node_id,
+            new_clip_path,
+            previous_clip_path: None,
+            previous_node_dirty: None,
+            previous_page_state: None,
+        }
+    }
+}
+
+impl EditCommand for CropImageCommand {
+    fn apply(&mut self, doc: &mut Document) -> Result<(), ModelError> {
+        let page = doc
+            .page_mut(self.page_id)
+            .ok_or(ModelError::PageNotFound(self.page_id))?;
+        let prev_page_state = page.state;
+
+        let node = page
+            .node_mut(self.node_id)
+            .ok_or(ModelError::NodeNotFound {
+                page_id: self.page_id,
+                node_id: self.node_id,
+            })?;
+        let SceneNode::Image(img) = node else {
+            return Err(ModelError::CommandFailed(format!(
+                "node {:?} is not an ImageNode",
+                self.node_id
+            )));
+        };
+
+        let prev_clip = img.clip_path.clone();
+        let prev_dirty = img.dirty;
+
+        img.clip_path = self.new_clip_path.clone();
+        img.dirty = true;
+        page.mark_dirty();
+
+        self.previous_clip_path = Some(prev_clip);
+        self.previous_node_dirty = Some(prev_dirty);
+        self.previous_page_state = Some(prev_page_state);
+        Ok(())
+    }
+
+    fn revert(&mut self, doc: &mut Document) -> Result<(), ModelError> {
+        let page = doc
+            .page_mut(self.page_id)
+            .ok_or(ModelError::PageNotFound(self.page_id))?;
+        let node = page
+            .node_mut(self.node_id)
+            .ok_or(ModelError::NodeNotFound {
+                page_id: self.page_id,
+                node_id: self.node_id,
+            })?;
+        let SceneNode::Image(img) = node else {
+            return Err(ModelError::CommandFailed(format!(
+                "node {:?} is not an ImageNode",
+                self.node_id
+            )));
+        };
+
+        if let Some(prev_clip) = self.previous_clip_path.take() {
+            img.clip_path = prev_clip;
+        }
+        if let Some(prev_dirty) = self.previous_node_dirty.take() {
+            img.dirty = prev_dirty;
+        }
+        if let Some(prev_state) = self.previous_page_state.take() {
+            page.state = prev_state;
+        }
+        Ok(())
+    }
+
+    fn description(&self) -> &str {
+        "Crop image"
     }
 }

@@ -1,4 +1,5 @@
 use std::ops::Range;
+use std::sync::Arc;
 
 use kurbo::Rect;
 use serde::{Deserialize, Serialize};
@@ -61,6 +62,8 @@ pub struct Page {
     pub id: PageId,
     /// Zero-based index in the source PDF, or `None` for newly created blank pages.
     pub source_page_index: Option<usize>,
+    /// Optional source PDF bytes when this page was merged from an external PDF document.
+    pub source_bytes_override: Option<Arc<Vec<u8>>>,
     pub media_box: Rect,
     pub crop_box: Option<Rect>,
     pub rotation: Rotation,
@@ -78,6 +81,7 @@ impl Page {
         Self {
             id,
             source_page_index: None,
+            source_bytes_override: None,
             media_box,
             crop_box: None,
             rotation: Rotation::Deg0,
@@ -93,6 +97,7 @@ impl Page {
         Self {
             id,
             source_page_index: Some(source_page_index),
+            source_bytes_override: None,
             media_box,
             crop_box: None,
             rotation: Rotation::Deg0,

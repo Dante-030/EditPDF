@@ -1,11 +1,20 @@
 //! Top-level `eframe::App` state and Word-style WYSIWYG UI shell for EditPDF.
 
 use std::collections::{HashMap, HashSet};
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
+use std::sync::Arc;
 
+use editpdf_export::{ExportError, PdfExporter, SaveOptions};
 use editpdf_import::{ImportError, ImportOptions};
-use editpdf_model::{Document, NodeId, PageId, PageState, SceneNode};
-use editpdf_render::{AsyncRenderWorker, RenderRequest, RenderedTile, TileKey};
+use editpdf_model::{
+    AddNodeCommand, AnchorPoint, Color, CropImageCommand, DeleteNodeCommand, DeletePageCommand,
+    Document, EditCommand, EditableSubpath, ImageNode, ImageResource, InsertPageCommand,
+    MoveNodeCommand, NodeId, Page, PageId, PageState, Paint, Paragraph, ReflowMode,
+    ReorderPageCommand, ReplaceImageCommand, ResizeNodeCommand, RotatePageCommand, SceneNode,
+    StrokeStyle, TextBlockNode, TextRun, TextStyle, VectorPathNode,
+};
+use editpdf_render::{AsyncRenderWorker, RenderRequest, RenderedTile, TileKey, render_live_layer};
+use kurbo::{Affine, Point, Rect, Shape};
 
 const THUMBNAIL_SCALE: f32 = 0.25;
 const THUMBNAIL_ZOOM_BUCKET: u32 = 25;
@@ -13,6 +22,8 @@ const MIN_ZOOM_PERCENT: f32 = 25.0;
 const MAX_ZOOM_PERCENT: f32 = 400.0;
 const ZOOM_STEP_PERCENT: f32 = 25.0;
 const MAX_CACHED_PAGE_TEXTURES: usize = 24;
+const A4_WIDTH_PT: f64 = 595.0;
+const A4_HEIGHT_PT: f64 = 842.0;
 
 /// Primary ribbon tabs displayed in the top menu bar.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
@@ -51,6 +62,43 @@ impl RibbonTab {
     }
 }
 
+/// Active drag-to-move interaction state on the central canvas.
+#[derive(Debug, Clone, Copy)]
+struct DragState {
+    page_id: PageId,
+    node_id: NodeId,
+    start_pointer: egui::Pos2,
+    current_pointer: egui::Pos2,
+    origin_bounds: Rect,
+}
+
+/// Cache key identifying the rendered Layer 2 live overlay texture.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+struct LiveOverlayKey {
+    page_id: PageId,
+    zoom_bucket: u32,
+    version: u64,
+}
+
+/// Deferred page-level action emitted from the thumbnails panel.
+enum ThumbnailAction {
+    Select(usize),
+    MoveUp(usize),
+    MoveDown(usize),
+    RotateCw(PageId),
+    Delete(usize),
+    InsertBlankAfterCurrent,
+}
+
+/// Deferred inspector action emitted from the right inspector panel.
+enum InspectorAction {
+    SelectNode(NodeId),
+    ApplyScale { scale_x: f64, scale_y: f64 },
+    DeleteSelected,
+    ReplaceSelectedImage,
+    CropSelectedImage(Option<kurbo::BezPath>),
+}
+
 /// Top-level application state for the EditPDF desktop editor.
 pub struct EditPdfApp {
     /// Canvas zoom factor expressed as a percentage (e.g. `100.0` = 100%).
@@ -76,11 +124,20 @@ pub struct EditPdfApp {
     password_input: String,
     password_error: Option<String>,
 
+    pending_save_path: Option<PathBuf>,
+    scale_x_input: f64,
+    scale_y_input: f64,
+    drag_state: Option<DragState>,
+
     render_worker: Option<AsyncRenderWorker>,
     thumbnail_textures: HashMap<PageId, egui::TextureHandle>,
     page_textures: HashMap<TileKey, egui::TextureHandle>,
     pending_thumbnails: HashSet<PageId>,
     pending_pages: HashSet<TileKey>,
+
+    live_overlay_texture: Option<egui::TextureHandle>,
+    live_overlay_version: u64,
+    rendered_live_overlay_key: Option<LiveOverlayKey>,
 }
 
 impl Default for EditPdfApp {
@@ -99,11 +156,18 @@ impl Default for EditPdfApp {
             pending_password_pdf: None,
             password_input: String::new(),
             password_error: None,
+            pending_save_path: None,
+            scale_x_input: 1.0,
+            scale_y_input: 1.0,
+            drag_state: None,
             render_worker: None,
             thumbnail_textures: HashMap::new(),
             page_textures: HashMap::new(),
             pending_thumbnails: HashSet::new(),
             pending_pages: HashSet::new(),
+            live_overlay_texture: None,
+            live_overlay_version: 0,
+            rendered_live_overlay_key: None,
         }
     }
 }
@@ -175,11 +239,7 @@ impl EditPdfApp {
         password: Option<String>,
         ctx: &egui::Context,
     ) {
-        let file_name = path.file_name().map_or_else(
-            || path.display().to_string(),
-            |n| n.to_string_lossy().into_owned(),
-        );
-
+        let file_name = display_file_name(&path);
         let total_pages = doc.pages.len();
         let has_signatures = doc.security.has_digital_signatures;
         let source_bytes = doc.source_bytes.clone();
@@ -188,7 +248,14 @@ impl EditPdfApp {
         self.page_textures.clear();
         self.pending_thumbnails.clear();
         self.pending_pages.clear();
+        self.live_overlay_texture = None;
+        self.rendered_live_overlay_key = None;
+        self.live_overlay_version = self.live_overlay_version.wrapping_add(1);
+        self.drag_state = None;
+        self.pending_save_path = None;
         self.selected_node = None;
+        self.scale_x_input = 1.0;
+        self.scale_y_input = 1.0;
         self.current_page = usize::from(total_pages > 0);
         self.total_pages = total_pages;
         self.zoom_percent = 100.0;
@@ -224,8 +291,609 @@ impl EditPdfApp {
         }
     }
 
+    fn invalidate_live_overlay(&mut self) {
+        self.live_overlay_version = self.live_overlay_version.wrapping_add(1);
+        self.rendered_live_overlay_key = None;
+    }
+
+    fn refresh_all_render_caches(&mut self) {
+        self.thumbnail_textures.clear();
+        self.page_textures.clear();
+        self.pending_thumbnails.clear();
+        self.pending_pages.clear();
+        self.invalidate_live_overlay();
+        self.request_all_thumbnails();
+        self.request_active_page_render();
+    }
+
+    fn sync_page_and_selection_bounds(&mut self) {
+        let Some(doc) = self.document.as_ref() else {
+            self.total_pages = 0;
+            self.current_page = 0;
+            self.selected_node = None;
+            return;
+        };
+
+        self.total_pages = doc.pages.len();
+        if self.total_pages == 0 {
+            self.current_page = 0;
+            self.selected_node = None;
+            return;
+        }
+        self.current_page = self.current_page.clamp(1, self.total_pages);
+
+        if let Some(node_id) = self.selected_node {
+            let exists = doc
+                .pages
+                .get(self.current_page - 1)
+                .is_some_and(|p| p.node(node_id).is_some());
+            if !exists {
+                self.selected_node = None;
+            }
+        }
+    }
+
+    fn execute_command(
+        &mut self,
+        cmd: Box<dyn EditCommand>,
+        refresh_pages: bool,
+        success_msg: Option<&str>,
+    ) -> bool {
+        let Some(doc) = self.document.as_mut() else {
+            return false;
+        };
+
+        match doc.execute_command(cmd) {
+            Ok(()) => {
+                self.sync_page_and_selection_bounds();
+                if refresh_pages {
+                    self.refresh_all_render_caches();
+                } else {
+                    self.invalidate_live_overlay();
+                }
+                if let Some(msg) = success_msg {
+                    self.status_message = String::from(msg);
+                }
+                true
+            }
+            Err(err) => {
+                tracing::warn!(error = %err, "Errore esecuzione comando");
+                self.status_message = format!("Errore comando: {err}");
+                false
+            }
+        }
+    }
+
+    fn perform_undo(&mut self) {
+        let Some(doc) = self.document.as_mut() else {
+            return;
+        };
+
+        match doc.undo() {
+            Ok(()) => {
+                self.drag_state = None;
+                self.sync_page_and_selection_bounds();
+                self.refresh_all_render_caches();
+                self.status_message = String::from("Operazione annullata (Undo)");
+            }
+            Err(err) => {
+                self.status_message = format!("Undo non disponibile: {err}");
+            }
+        }
+    }
+
+    fn perform_redo(&mut self) {
+        let Some(doc) = self.document.as_mut() else {
+            return;
+        };
+
+        match doc.redo() {
+            Ok(()) => {
+                self.drag_state = None;
+                self.sync_page_and_selection_bounds();
+                self.refresh_all_render_caches();
+                self.status_message = String::from("Operazione ripetuta (Redo)");
+            }
+            Err(err) => {
+                self.status_message = format!("Redo non disponibile: {err}");
+            }
+        }
+    }
+
+    fn save_pdf_dialog(&mut self, force_save_as: bool, ctx: &egui::Context) {
+        if self.document.is_none() {
+            return;
+        }
+
+        let target_path = if !force_save_as && let Some(existing) = self.selected_file.clone() {
+            existing
+        } else if let Some(path) = rfd::FileDialog::new()
+            .add_filter("PDF", &["pdf"])
+            .save_file()
+        {
+            path
+        } else {
+            return;
+        };
+
+        self.save_pdf(target_path, false, ctx);
+    }
+
+    fn save_pdf(&mut self, path: PathBuf, allow_invalidate_signatures: bool, ctx: &egui::Context) {
+        let Some(doc) = self.document.as_ref() else {
+            return;
+        };
+
+        let options = SaveOptions {
+            allow_invalidate_signatures,
+            ..SaveOptions::default()
+        };
+
+        match PdfExporter.export_to_path(doc, &path, &options) {
+            Ok(()) => {
+                let file_name = display_file_name(&path);
+                self.pending_save_path = None;
+                self.selected_file = Some(path.clone());
+                self.status_message = format!("Salvato: {file_name}");
+                self.reload_renderer_from_disk(&path, ctx);
+            }
+            Err(ExportError::SignatureInvalidationBlocked) => {
+                tracing::info!(
+                    path = %path.display(),
+                    "Salvataggio bloccato: richiesta conferma firma digitale"
+                );
+                self.pending_save_path = Some(path);
+                self.status_message =
+                    String::from("Attenzione: conferma richiesta per sovrascrivere firma digitale");
+            }
+            Err(err) => {
+                tracing::error!(path = %path.display(), error = %err, "Errore salvataggio PDF");
+                self.status_message = format!("Errore salvataggio: {err}");
+            }
+        }
+    }
+
+    fn reload_renderer_from_disk(&mut self, path: &Path, ctx: &egui::Context) {
+        match std::fs::read(path) {
+            Ok(bytes) if !bytes.is_empty() => {
+                match AsyncRenderWorker::spawn(Arc::new(bytes), self.doc_password.clone()) {
+                    Ok(worker) => {
+                        self.render_worker = Some(worker);
+                        self.refresh_all_render_caches();
+                        ctx.request_repaint();
+                    }
+                    Err(err) => {
+                        tracing::warn!(
+                            path = %path.display(),
+                            error = %err,
+                            "Impossibile riavviare il worker di rendering dopo il salvataggio"
+                        );
+                    }
+                }
+            }
+            Ok(_) => {
+                tracing::warn!(
+                    path = %path.display(),
+                    "File salvato vuoto; skip ricaricamento renderer"
+                );
+            }
+            Err(err) => {
+                tracing::warn!(
+                    path = %path.display(),
+                    error = %err,
+                    "Impossibile rileggere il PDF salvato per aggiornare la preview"
+                );
+            }
+        }
+    }
+
+    fn insert_blank_page(&mut self) {
+        let Some(doc) = self.document.as_ref() else {
+            return;
+        };
+        let page_id = doc.next_page_id();
+        let insert_idx = self.current_page.min(doc.pages.len());
+        let blank_page = Page::new_blank(page_id, Rect::new(0.0, 0.0, A4_WIDTH_PT, A4_HEIGHT_PT));
+
+        if self.execute_command(
+            Box::new(InsertPageCommand::new(insert_idx, blank_page)),
+            true,
+            Some("Pagina vuota A4 inserita"),
+        ) {
+            self.current_page = (insert_idx + 1).clamp(1, self.total_pages);
+            self.selected_node = None;
+            self.request_active_page_render();
+        }
+    }
+
+    fn merge_pdf_dialog(&mut self) {
+        if self.document.is_none() {
+            return;
+        }
+
+        let Some(path) = rfd::FileDialog::new()
+            .add_filter("PDF", &["pdf"])
+            .pick_file()
+        else {
+            return;
+        };
+
+        let bytes = match std::fs::read(&path) {
+            Ok(b) => b,
+            Err(err) => {
+                tracing::error!(path = %path.display(), error = %err, "Errore lettura PDF da unire");
+                self.status_message = format!("Errore lettura PDF: {err}");
+                return;
+            }
+        };
+
+        let options = ImportOptions {
+            password: None,
+            read_piece_info: true,
+        };
+        let other_doc = match editpdf_import::load_document(bytes, &options) {
+            Ok(doc) => doc,
+            Err(err) => {
+                tracing::error!(path = %path.display(), error = %err, "Errore importazione PDF da unire");
+                self.status_message = format!("Errore unione PDF: {err}");
+                return;
+            }
+        };
+
+        let other_source = other_doc.source_bytes.clone();
+        let mut inserted_count = 0usize;
+
+        for mut imported_page in other_doc.pages {
+            let Some(doc) = self.document.as_ref() else {
+                break;
+            };
+            let fresh_id = doc.next_page_id();
+            let insert_idx = doc.pages.len();
+            imported_page.id = fresh_id;
+            imported_page.source_bytes_override = Some(other_source.clone());
+
+            if self.execute_command(
+                Box::new(InsertPageCommand::new(insert_idx, imported_page)),
+                false,
+                None,
+            ) {
+                inserted_count += 1;
+            } else {
+                break;
+            }
+        }
+
+        if inserted_count > 0 {
+            self.refresh_all_render_caches();
+            self.status_message = format!(
+                "Unite {inserted_count} pagine da {}",
+                display_file_name(&path)
+            );
+        }
+    }
+
+    fn insert_text_node(&mut self) {
+        let Some(page_index) = self.active_page_index() else {
+            return;
+        };
+        self.ensure_scene_graph_extracted(page_index);
+
+        let Some(doc) = self.document.as_ref() else {
+            return;
+        };
+        let Some(page_id) = doc.pages.get(page_index).map(|p| p.id) else {
+            return;
+        };
+
+        let node_id = doc.next_node_id();
+        let node = SceneNode::TextBlock(TextBlockNode {
+            id: node_id,
+            origin: None,
+            dirty: true,
+            bounds: Rect::new(72.0, 72.0, 232.0, 108.0),
+            transform: Affine::IDENTITY,
+            paragraphs: vec![Paragraph {
+                runs: vec![TextRun {
+                    text: String::from("Nuovo testo"),
+                    style: TextStyle {
+                        font_size: 14.0,
+                        color: Color::BLACK,
+                        ..TextStyle::default()
+                    },
+                }],
+                ..Paragraph::default()
+            }],
+            reflow_mode: ReflowMode::AutoWrap,
+        });
+
+        if self.execute_command(
+            Box::new(AddNodeCommand::new(page_id, node)),
+            false,
+            Some("Casella di testo inserita"),
+        ) {
+            self.selected_node = Some(node_id);
+        }
+    }
+
+    fn insert_shape_node(&mut self) {
+        let Some(page_index) = self.active_page_index() else {
+            return;
+        };
+        self.ensure_scene_graph_extracted(page_index);
+
+        let Some(doc) = self.document.as_ref() else {
+            return;
+        };
+        let Some(page_id) = doc.pages.get(page_index).map(|p| p.id) else {
+            return;
+        };
+
+        let node_id = doc.next_node_id();
+        let rect_subpath = EditableSubpath {
+            points: vec![
+                AnchorPoint::corner(Point::new(100.0, 140.0)),
+                AnchorPoint::corner(Point::new(220.0, 140.0)),
+                AnchorPoint::corner(Point::new(220.0, 220.0)),
+                AnchorPoint::corner(Point::new(100.0, 220.0)),
+            ],
+            closed: true,
+        };
+        let node = SceneNode::VectorPath(VectorPathNode {
+            id: node_id,
+            origin: None,
+            dirty: true,
+            subpaths: vec![rect_subpath],
+            fill: Some(Paint::Solid(Color::rgba(59, 130, 246, 85))),
+            stroke: Some(StrokeStyle {
+                paint: Paint::Solid(Color::rgb(30, 64, 175)),
+                width: 2.0,
+                ..StrokeStyle::default()
+            }),
+            transform: Affine::IDENTITY,
+            clip_path: None,
+        });
+
+        if self.execute_command(
+            Box::new(AddNodeCommand::new(page_id, node)),
+            false,
+            Some("Forma vettoriale inserita"),
+        ) {
+            self.selected_node = Some(node_id);
+        }
+    }
+
+    fn load_image_resource_from_dialog(
+        &mut self,
+    ) -> Option<(editpdf_model::ImageResourceId, bool)> {
+        let path = rfd::FileDialog::new()
+            .add_filter("Immagini", &["jpg", "jpeg", "png"])
+            .pick_file()?;
+
+        let bytes = match std::fs::read(&path) {
+            Ok(b) => b,
+            Err(err) => {
+                tracing::error!(path = %path.display(), error = %err, "Errore lettura immagine");
+                self.status_message = format!("Errore lettura immagine: {err}");
+                return None;
+            }
+        };
+
+        let ext = path
+            .extension()
+            .and_then(|s| s.to_str())
+            .map(str::to_ascii_lowercase)
+            .unwrap_or_default();
+
+        let (mime_type, is_png) = match ext.as_str() {
+            "jpg" | "jpeg" => (String::from("image/jpeg"), false),
+            "png" => (String::from("image/png"), true),
+            _ => {
+                self.status_message =
+                    String::from("Formato immagine non supportato (usa JPG o PNG)");
+                return None;
+            }
+        };
+
+        let (width, height) = if is_png {
+            (200, 150)
+        } else {
+            parse_jpeg_dimensions(&bytes).unwrap_or((200, 150))
+        };
+
+        let doc = self.document.as_mut()?;
+        let image_id = doc.next_image_id();
+        doc.resources.insert_image(ImageResource {
+            id: image_id,
+            data: Arc::new(bytes),
+            width,
+            height,
+            mime_type,
+        });
+
+        Some((image_id, is_png))
+    }
+
+    fn insert_image_dialog(&mut self) {
+        let Some(page_index) = self.active_page_index() else {
+            return;
+        };
+        self.ensure_scene_graph_extracted(page_index);
+
+        let Some((image_id, is_png)) = self.load_image_resource_from_dialog() else {
+            return;
+        };
+
+        let Some(doc) = self.document.as_ref() else {
+            return;
+        };
+        let Some(page_id) = doc.pages.get(page_index).map(|p| p.id) else {
+            return;
+        };
+
+        let node_id = doc.next_node_id();
+        let node = SceneNode::Image(ImageNode {
+            id: node_id,
+            origin: None,
+            dirty: true,
+            image_ref: image_id,
+            transform: Affine::translate((80.0, 180.0)) * Affine::scale_non_uniform(200.0, 150.0),
+            clip_path: None,
+            opacity: 1.0,
+        });
+
+        let msg = if is_png {
+            "Immagine PNG inserita (nota: l'esportazione PDF nativa in Milestone 2 supporta JPEG)"
+        } else {
+            "Immagine JPEG inserita"
+        };
+
+        if self.execute_command(
+            Box::new(AddNodeCommand::new(page_id, node)),
+            false,
+            Some(msg),
+        ) {
+            self.selected_node = Some(node_id);
+        }
+    }
+
+    fn replace_selected_image_dialog(&mut self) {
+        let Some(page_index) = self.active_page_index() else {
+            return;
+        };
+        let Some(node_id) = self.selected_node else {
+            return;
+        };
+        let Some(page_id) = self
+            .document
+            .as_ref()
+            .and_then(|d| d.pages.get(page_index))
+            .filter(|p| matches!(p.node(node_id), Some(SceneNode::Image(_))))
+            .map(|p| p.id)
+        else {
+            return;
+        };
+
+        let Some((new_image_id, is_png)) = self.load_image_resource_from_dialog() else {
+            return;
+        };
+
+        let msg = if is_png {
+            "Immagine sostituita con PNG (nota: esportazione PDF nativa supporta JPEG)"
+        } else {
+            "Immagine sostituita"
+        };
+
+        self.execute_command(
+            Box::new(ReplaceImageCommand::new(page_id, node_id, new_image_id)),
+            false,
+            Some(msg),
+        );
+    }
+
+    fn delete_selected_node(&mut self) {
+        let Some(page_index) = self.active_page_index() else {
+            return;
+        };
+        let Some(node_id) = self.selected_node else {
+            return;
+        };
+        let Some(page_id) = self
+            .document
+            .as_ref()
+            .and_then(|d| d.pages.get(page_index).map(|p| p.id))
+        else {
+            return;
+        };
+
+        if self.execute_command(
+            Box::new(DeleteNodeCommand::new(page_id, node_id)),
+            false,
+            Some("Oggetto eliminato"),
+        ) {
+            self.selected_node = None;
+            self.drag_state = None;
+        }
+    }
+
+    fn handle_keyboard_shortcuts(&mut self, ctx: &egui::Context) {
+        if self.document.is_none() || self.pending_password_pdf.is_some() {
+            return;
+        }
+        if ctx.egui_wants_keyboard_input() {
+            return;
+        }
+
+        let (undo_pressed, redo_pressed, delete_pressed) = ctx.input(|i| {
+            let cmd = i.modifiers.ctrl || i.modifiers.command;
+            let undo = cmd && !i.modifiers.shift && i.key_pressed(egui::Key::Z);
+            let redo = (cmd && i.key_pressed(egui::Key::Y))
+                || (cmd && i.modifiers.shift && i.key_pressed(egui::Key::Z));
+            let delete = i.key_pressed(egui::Key::Delete);
+            (undo, redo, delete)
+        });
+
+        if undo_pressed {
+            self.perform_undo();
+        } else if redo_pressed {
+            self.perform_redo();
+        } else if delete_pressed && self.selected_node.is_some() {
+            self.delete_selected_node();
+        }
+    }
+
+    fn update_live_overlay_if_needed(&mut self, ctx: &egui::Context) {
+        let Some(page_index) = self.active_page_index() else {
+            self.live_overlay_texture = None;
+            self.rendered_live_overlay_key = None;
+            return;
+        };
+        let Some(doc) = self.document.as_ref() else {
+            return;
+        };
+        let Some(page) = doc.pages.get(page_index) else {
+            return;
+        };
+
+        let has_dirty_node = page.nodes.iter().any(SceneNode::is_dirty);
+        if !has_dirty_node && self.selected_node.is_none() {
+            self.live_overlay_texture = None;
+            self.rendered_live_overlay_key = None;
+            return;
+        }
+
+        let target_bucket = quantized_zoom_bucket(self.zoom_percent);
+        let key = LiveOverlayKey {
+            page_id: page.id,
+            zoom_bucket: target_bucket,
+            version: self.live_overlay_version,
+        };
+        if self.rendered_live_overlay_key == Some(key) {
+            return;
+        }
+
+        let active_nodes: Vec<NodeId> = self.selected_node.into_iter().collect();
+        let scale = bucket_scale(target_bucket);
+
+        match render_live_layer(page, &doc.resources, scale, &active_nodes) {
+            Ok(tile) => {
+                let name = format!("live_overlay_page_{}_v{}", page.id.0, key.version);
+                let tex = upload_tile_texture(ctx, name, &tile);
+                self.live_overlay_texture = Some(tex);
+                self.rendered_live_overlay_key = Some(key);
+            }
+            Err(err) => {
+                tracing::warn!(
+                    page_id = page.id.0,
+                    error = %err,
+                    "Errore rendering live overlay"
+                );
+            }
+        }
+    }
+
     fn request_all_thumbnails(&mut self) {
-        let (Some(doc), Some(worker)) = (self.document.as_ref(), self.render_worker.as_ref()) else {
+        let (Some(doc), Some(worker)) = (self.document.as_ref(), self.render_worker.as_ref())
+        else {
             return;
         };
 
@@ -249,7 +917,8 @@ impl EditPdfApp {
         let Some(page_index) = self.active_page_index() else {
             return;
         };
-        let (Some(doc), Some(worker)) = (self.document.as_ref(), self.render_worker.as_ref()) else {
+        let (Some(doc), Some(worker)) = (self.document.as_ref(), self.render_worker.as_ref())
+        else {
             return;
         };
         let Some(page) = doc.pages.get(page_index) else {
@@ -394,6 +1063,7 @@ impl EditPdfApp {
             }
         } else {
             self.selected_node = None;
+            self.invalidate_live_overlay();
         }
     }
 
@@ -407,6 +1077,8 @@ impl EditPdfApp {
         }
         self.current_page = clamped;
         self.selected_node = None;
+        self.drag_state = None;
+        self.invalidate_live_overlay();
         self.request_active_page_render();
         if self.inspector_mode {
             self.ensure_scene_graph_extracted(clamped - 1);
@@ -426,6 +1098,7 @@ impl EditPdfApp {
         let next = (self.zoom_percent + delta).clamp(MIN_ZOOM_PERCENT, MAX_ZOOM_PERCENT);
         if (next - self.zoom_percent).abs() > f32::EPSILON {
             self.zoom_percent = next;
+            self.invalidate_live_overlay();
             self.request_active_page_render();
         }
     }
@@ -434,11 +1107,16 @@ impl EditPdfApp {
         let next = value.clamp(MIN_ZOOM_PERCENT, MAX_ZOOM_PERCENT);
         if (next - self.zoom_percent).abs() > f32::EPSILON {
             self.zoom_percent = next;
+            self.invalidate_live_overlay();
             self.request_active_page_render();
         }
     }
 
-    fn find_best_page_texture(&self, page_id: PageId, target_bucket: u32) -> Option<&egui::TextureHandle> {
+    fn find_best_page_texture(
+        &self,
+        page_id: PageId,
+        target_bucket: u32,
+    ) -> Option<&egui::TextureHandle> {
         let exact = TileKey {
             page_id,
             zoom_bucket: target_bucket,
@@ -510,8 +1188,80 @@ impl EditPdfApp {
         }
     }
 
+    fn render_signature_warning_modal(&mut self, ctx: &egui::Context) {
+        if self.pending_save_path.is_none() {
+            return;
+        }
+
+        let mut save_anyway = false;
+        let mut save_as = false;
+        let mut cancel = false;
+
+        egui::Window::new("Attenzione: Firma digitale")
+            .collapsible(false)
+            .resizable(false)
+            .anchor(egui::Align2::CENTER_CENTER, egui::vec2(0.0, 0.0))
+            .show(ctx, |ui| {
+                ui.set_min_width(360.0);
+                ui.colored_label(
+                    egui::Color32::from_rgb(217, 119, 6),
+                    "Questo documento contiene una firma digitale crittografica.",
+                );
+                ui.add_space(6.0);
+                ui.label(
+                    "Il salvataggio delle modifiche invaliderà la firma digitale esistente. \
+                     Vuoi salvare comunque oppure salvare una copia con un altro nome?",
+                );
+                ui.add_space(12.0);
+                ui.horizontal(|ui| {
+                    if ui.button("Salva comunque").clicked() {
+                        save_anyway = true;
+                    }
+                    if ui.button("Salva con nome...").clicked() {
+                        save_as = true;
+                    }
+                    if ui.button("Annulla").clicked() {
+                        cancel = true;
+                    }
+                });
+            });
+
+        if cancel {
+            self.pending_save_path = None;
+            self.status_message = String::from("Salvataggio annullato");
+        } else if save_anyway && let Some(path) = self.pending_save_path.take() {
+            self.save_pdf(path, true, ctx);
+        } else if save_as {
+            self.pending_save_path = None;
+            if let Some(new_path) = rfd::FileDialog::new()
+                .add_filter("PDF", &["pdf"])
+                .save_file()
+            {
+                self.save_pdf(new_path, true, ctx);
+            }
+        }
+    }
+
     fn render_top_ribbon(&mut self, ui: &mut egui::Ui) {
         let ctx = ui.ctx().clone();
+        let can_undo = self.document.as_ref().is_some_and(Document::can_undo);
+        let can_redo = self.document.as_ref().is_some_and(Document::can_redo);
+        let has_file = self.document.is_some();
+
+        let mut do_undo = false;
+        let mut do_redo = false;
+        let mut do_open = false;
+        let mut do_save = false;
+        let mut do_save_as = false;
+        let mut do_merge = false;
+        let mut do_insert_blank_page = false;
+        let mut do_insert_text = false;
+        let mut do_insert_shape = false;
+        let mut do_insert_image = false;
+        let mut zoom_delta: Option<f32> = None;
+        let mut zoom_exact: Option<f32> = None;
+        let mut do_toggle_inspector = false;
+
         egui::Panel::top("top_ribbon_panel").show(ui, |ui| {
             ui.add_space(4.0);
             ui.horizontal(|ui| {
@@ -526,11 +1276,19 @@ impl EditPdfApp {
 
                 ui.separator();
 
-                if ui.button("Undo").clicked() {
-                    self.status_message = String::from("Undo (Milestone 2)");
+                if ui
+                    .add_enabled(can_undo, egui::Button::new("Undo"))
+                    .on_hover_text("Annulla (Ctrl+Z)")
+                    .clicked()
+                {
+                    do_undo = true;
                 }
-                if ui.button("Redo").clicked() {
-                    self.status_message = String::from("Redo (Milestone 2)");
+                if ui
+                    .add_enabled(can_redo, egui::Button::new("Redo"))
+                    .on_hover_text("Ripeti (Ctrl+Y)")
+                    .clicked()
+                {
+                    do_redo = true;
                 }
             });
 
@@ -538,23 +1296,30 @@ impl EditPdfApp {
 
             ui.horizontal_wrapped(|ui| {
                 if ui.button("Apri PDF...").clicked() {
-                    self.open_pdf_dialog(&ctx);
+                    do_open = true;
                 }
 
-                let has_file = self.document.is_some();
-                if ui.add_enabled(has_file, egui::Button::new("Salva")).clicked() {
-                    self.status_message =
-                        String::from("Salvataggio chirurgico disponibile in Milestone 2");
+                if ui
+                    .add_enabled(has_file, egui::Button::new("Salva"))
+                    .clicked()
+                {
+                    do_save = true;
+                }
+                if ui
+                    .add_enabled(has_file, egui::Button::new("Salva con nome..."))
+                    .clicked()
+                {
+                    do_save_as = true;
                 }
 
                 ui.separator();
 
                 if ui.button("Zoom -").clicked() {
-                    self.adjust_zoom(-ZOOM_STEP_PERCENT);
+                    zoom_delta = Some(-ZOOM_STEP_PERCENT);
                 }
                 ui.label(format!("{:.0}%", self.zoom_percent));
                 if ui.button("Zoom +").clicked() {
-                    self.adjust_zoom(ZOOM_STEP_PERCENT);
+                    zoom_delta = Some(ZOOM_STEP_PERCENT);
                 }
 
                 ui.separator();
@@ -565,13 +1330,19 @@ impl EditPdfApp {
                     .on_hover_text("Mostra overlay bounding-box dello Scene Graph")
                     .clicked()
                 {
-                    self.toggle_inspector_mode();
+                    do_toggle_inspector = true;
                 }
 
                 ui.separator();
 
                 match self.active_tab {
                     RibbonTab::File => {
+                        if ui
+                            .add_enabled(has_file, egui::Button::new("Unisci PDF..."))
+                            .clicked()
+                        {
+                            do_merge = true;
+                        }
                         ui.label("Gestione documento PDF locale offline");
                     }
                     RibbonTab::Home => {
@@ -581,10 +1352,36 @@ impl EditPdfApp {
                         ui.label("Font / Stile paragrafo");
                     }
                     RibbonTab::Insert => {
-                        let _ = ui.button("+ Testo");
-                        let _ = ui.button("+ Immagine");
-                        let _ = ui.button("+ Tabella");
-                        let _ = ui.button("+ Bézier");
+                        if ui
+                            .add_enabled(has_file, egui::Button::new("+ Testo"))
+                            .clicked()
+                        {
+                            do_insert_text = true;
+                        }
+                        if ui
+                            .add_enabled(has_file, egui::Button::new("+ Forma"))
+                            .clicked()
+                        {
+                            do_insert_shape = true;
+                        }
+                        if ui
+                            .add_enabled(has_file, egui::Button::new("+ Immagine"))
+                            .clicked()
+                        {
+                            do_insert_image = true;
+                        }
+                        if ui
+                            .add_enabled(has_file, egui::Button::new("+ Pagina"))
+                            .clicked()
+                        {
+                            do_insert_blank_page = true;
+                        }
+                        if ui
+                            .add_enabled(has_file, egui::Button::new("Unisci PDF..."))
+                            .clicked()
+                        {
+                            do_merge = true;
+                        }
                     }
                     RibbonTab::Table => {
                         let _ = ui.button("+ Riga");
@@ -597,7 +1394,7 @@ impl EditPdfApp {
                     }
                     RibbonTab::View => {
                         if ui.button("100%").clicked() {
-                            self.set_zoom(100.0);
+                            zoom_exact = Some(100.0);
                         }
                         if ui
                             .add_enabled(
@@ -607,7 +1404,7 @@ impl EditPdfApp {
                             )
                             .clicked()
                         {
-                            self.toggle_inspector_mode();
+                            do_toggle_inspector = true;
                         }
                         ui.label("Guide magnetiche & Scene Graph");
                     }
@@ -615,6 +1412,46 @@ impl EditPdfApp {
             });
             ui.add_space(4.0);
         });
+
+        if do_undo {
+            self.perform_undo();
+        }
+        if do_redo {
+            self.perform_redo();
+        }
+        if do_open {
+            self.open_pdf_dialog(&ctx);
+        }
+        if do_save {
+            self.save_pdf_dialog(false, &ctx);
+        }
+        if do_save_as {
+            self.save_pdf_dialog(true, &ctx);
+        }
+        if do_merge {
+            self.merge_pdf_dialog();
+        }
+        if do_insert_blank_page {
+            self.insert_blank_page();
+        }
+        if do_insert_text {
+            self.insert_text_node();
+        }
+        if do_insert_shape {
+            self.insert_shape_node();
+        }
+        if do_insert_image {
+            self.insert_image_dialog();
+        }
+        if let Some(delta) = zoom_delta {
+            self.adjust_zoom(delta);
+        }
+        if let Some(exact) = zoom_exact {
+            self.set_zoom(exact);
+        }
+        if do_toggle_inspector {
+            self.toggle_inspector_mode();
+        }
     }
 
     fn render_bottom_status_bar(&self, ui: &mut egui::Ui) {
@@ -653,14 +1490,24 @@ impl EditPdfApp {
     }
 
     fn render_left_thumbnails(&mut self, ui: &mut egui::Ui) {
-        let mut clicked_page: Option<usize> = None;
+        let mut action: Option<ThumbnailAction> = None;
+        let has_doc = self.document.is_some();
 
         egui::Panel::left("left_thumbnails_panel")
             .resizable(true)
-            .default_size(170.0)
-            .min_size(130.0)
+            .default_size(185.0)
+            .min_size(145.0)
             .show(ui, |ui| {
-                ui.heading("Miniature");
+                ui.horizontal(|ui| {
+                    ui.heading("Miniature");
+                    if ui
+                        .add_enabled(has_doc, egui::Button::new("+ Pagina").small())
+                        .on_hover_text("Inserisci pagina vuota A4 dopo la pagina corrente")
+                        .clicked()
+                    {
+                        action = Some(ThumbnailAction::InsertBlankAfterCurrent);
+                    }
+                });
                 ui.separator();
 
                 egui::ScrollArea::vertical().show(ui, |ui| {
@@ -669,6 +1516,7 @@ impl EditPdfApp {
                         return;
                     };
 
+                    let page_count = doc.pages.len();
                     for (idx, page) in doc.pages.iter().enumerate() {
                         let page_num = idx + 1;
                         let is_selected = self.current_page == page_num;
@@ -677,7 +1525,7 @@ impl EditPdfApp {
                             let h = page.media_box.height().max(1.0) as f32;
                             (h / w).clamp(0.4, 2.0)
                         };
-                        let thumb_w = (ui.available_width() - 16.0).clamp(90.0, 140.0);
+                        let thumb_w = (ui.available_width() - 16.0).clamp(90.0, 145.0);
                         let thumb_h = thumb_w * aspect;
 
                         let stroke = if is_selected {
@@ -730,17 +1578,57 @@ impl EditPdfApp {
                                     ui.add_space(2.0);
                                     let badge_resp = ui.selectable_label(
                                         is_selected,
-                                        format!("Pag. {page_num}"),
+                                        format!("Pag. {page_num} ({}°)", page.rotation.degrees()),
                                     );
 
                                     if img_resp.clicked() || badge_resp.clicked() {
-                                        clicked_page = Some(page_num);
+                                        action = Some(ThumbnailAction::Select(page_num));
                                     }
+
+                                    ui.horizontal(|ui| {
+                                        ui.spacing_mut().item_spacing.x = 3.0;
+                                        if ui
+                                            .add_enabled(idx > 0, egui::Button::new("▲").small())
+                                            .on_hover_text("Sposta pagina su")
+                                            .clicked()
+                                        {
+                                            action = Some(ThumbnailAction::MoveUp(idx));
+                                        }
+                                        if ui
+                                            .add_enabled(
+                                                idx + 1 < page_count,
+                                                egui::Button::new("▼").small(),
+                                            )
+                                            .on_hover_text("Sposta pagina giù")
+                                            .clicked()
+                                        {
+                                            action = Some(ThumbnailAction::MoveDown(idx));
+                                        }
+                                        if ui
+                                            .add(egui::Button::new("↻").small())
+                                            .on_hover_text("Ruota +90° in senso orario")
+                                            .clicked()
+                                        {
+                                            action = Some(ThumbnailAction::RotateCw(page.id));
+                                        }
+                                        if ui
+                                            .add_enabled(
+                                                page_count > 1,
+                                                egui::Button::new("🗑").small(),
+                                            )
+                                            .on_hover_text("Elimina pagina")
+                                            .clicked()
+                                        {
+                                            action = Some(ThumbnailAction::Delete(idx));
+                                        }
+                                    });
                                 });
                             });
 
-                        if frame_resp.response.interact(egui::Sense::click()).clicked() {
-                            clicked_page = Some(page_num);
+                        if action.is_none()
+                            && frame_resp.response.interact(egui::Sense::click()).clicked()
+                        {
+                            action = Some(ThumbnailAction::Select(page_num));
                         }
 
                         ui.add_space(6.0);
@@ -748,18 +1636,62 @@ impl EditPdfApp {
                 });
             });
 
-        if let Some(page_num) = clicked_page {
-            self.select_page(page_num);
+        if let Some(act) = action {
+            match act {
+                ThumbnailAction::Select(page_num) => {
+                    self.select_page(page_num);
+                }
+                ThumbnailAction::MoveUp(idx) if idx > 0 => {
+                    let was_current = self.current_page == idx + 1;
+                    if self.execute_command(
+                        Box::new(ReorderPageCommand::new(idx, idx - 1)),
+                        true,
+                        Some("Pagina spostata su"),
+                    ) && was_current
+                    {
+                        self.current_page = idx;
+                    }
+                }
+                ThumbnailAction::MoveDown(idx) if idx + 1 < self.total_pages => {
+                    let was_current = self.current_page == idx + 1;
+                    if self.execute_command(
+                        Box::new(ReorderPageCommand::new(idx, idx + 1)),
+                        true,
+                        Some("Pagina spostata giù"),
+                    ) && was_current
+                    {
+                        self.current_page = idx + 2;
+                    }
+                }
+                ThumbnailAction::RotateCw(page_id) => {
+                    self.execute_command(
+                        Box::new(RotatePageCommand::new(page_id, 1)),
+                        true,
+                        Some("Pagina ruotata +90°"),
+                    );
+                }
+                ThumbnailAction::Delete(idx) if self.total_pages > 1 => {
+                    self.execute_command(
+                        Box::new(DeletePageCommand::new(idx)),
+                        true,
+                        Some("Pagina eliminata"),
+                    );
+                }
+                ThumbnailAction::InsertBlankAfterCurrent => {
+                    self.insert_blank_page();
+                }
+                _ => {}
+            }
         }
     }
 
     fn render_right_inspector(&mut self, ui: &mut egui::Ui) {
-        let mut clicked_node: Option<NodeId> = None;
+        let mut action: Option<InspectorAction> = None;
 
         egui::Panel::right("right_inspector_panel")
             .resizable(true)
-            .default_size(250.0)
-            .min_size(190.0)
+            .default_size(265.0)
+            .min_size(200.0)
             .show(ui, |ui| {
                 ui.heading("Ispettore");
                 ui.label("Proprietà nodo");
@@ -769,9 +1701,8 @@ impl EditPdfApp {
                     .active_page_index()
                     .and_then(|idx| self.document.as_ref().and_then(|d| d.pages.get(idx)));
 
-                let selected_scene_node = active_page.and_then(|page| {
-                    self.selected_node.and_then(|id| page.node(id))
-                });
+                let selected_scene_node =
+                    active_page.and_then(|page| self.selected_node.and_then(|id| page.node(id)));
 
                 egui::Grid::new("inspector_properties_grid")
                     .num_columns(2)
@@ -835,6 +1766,67 @@ impl EditPdfApp {
                 if let (Some(node), Some(doc)) = (selected_scene_node, self.document.as_ref()) {
                     ui.add_space(8.0);
                     ui.separator();
+                    ui.strong("Trasformazione & Azioni");
+                    ui.add_space(4.0);
+
+                    ui.horizontal(|ui| {
+                        ui.label("Scala X");
+                        ui.add(
+                            egui::DragValue::new(&mut self.scale_x_input)
+                                .speed(0.05)
+                                .range(0.1..=10.0),
+                        );
+                        ui.label("Y");
+                        ui.add(
+                            egui::DragValue::new(&mut self.scale_y_input)
+                                .speed(0.05)
+                                .range(0.1..=10.0),
+                        );
+                    });
+
+                    ui.horizontal(|ui| {
+                        if ui.button("Applica scala").clicked() {
+                            action = Some(InspectorAction::ApplyScale {
+                                scale_x: self.scale_x_input,
+                                scale_y: self.scale_y_input,
+                            });
+                        }
+                        if ui
+                            .button("Elimina oggetto")
+                            .on_hover_text("Elimina nodo selezionato (Canc/Delete)")
+                            .clicked()
+                        {
+                            action = Some(InspectorAction::DeleteSelected);
+                        }
+                    });
+
+                    if let SceneNode::Image(img_node) = node {
+                        ui.add_space(6.0);
+                        ui.separator();
+                        ui.strong("Azioni immagine");
+                        ui.add_space(4.0);
+                        if ui.button("Sostituisci immagine...").clicked() {
+                            action = Some(InspectorAction::ReplaceSelectedImage);
+                        }
+                        ui.horizontal(|ui| {
+                            if ui.button("Ritaglia (10%)").clicked() {
+                                let inset = Rect::new(0.1, 0.1, 0.9, 0.9).to_path(0.1);
+                                action = Some(InspectorAction::CropSelectedImage(Some(inset)));
+                            }
+                            if ui
+                                .add_enabled(
+                                    img_node.clip_path.is_some(),
+                                    egui::Button::new("Rimuovi ritaglio"),
+                                )
+                                .clicked()
+                            {
+                                action = Some(InspectorAction::CropSelectedImage(None));
+                            }
+                        });
+                    }
+
+                    ui.add_space(8.0);
+                    ui.separator();
                     ui.strong("Dettagli");
                     ui.add_space(4.0);
                     render_node_extra_details(ui, node, doc);
@@ -846,6 +1838,12 @@ impl EditPdfApp {
                     ui.add_space(10.0);
                     ui.separator();
                     ui.strong(format!("Scene Graph ({} nodi)", page.nodes.len()));
+                    if !page.removed_origins.is_empty() {
+                        ui.colored_label(
+                            egui::Color32::from_rgb(217, 119, 6),
+                            format!("Origini rimosse: {}", page.removed_origins.len()),
+                        );
+                    }
                     ui.add_space(4.0);
 
                     if page.nodes.is_empty() {
@@ -856,13 +1854,14 @@ impl EditPdfApp {
                             .show(ui, |ui| {
                                 for (idx, node) in page.nodes.iter().enumerate() {
                                     let is_selected = self.selected_node == Some(node.id());
+                                    let dirty_mark = if node.is_dirty() { "*" } else { "" };
                                     let label = format!(
-                                        "[#{idx}] {} ({})",
+                                        "[#{idx}] {} ({}){dirty_mark}",
                                         node.kind_name(),
                                         node.id().0
                                     );
                                     if ui.selectable_label(is_selected, label).clicked() {
-                                        clicked_node = Some(node.id());
+                                        action = Some(InspectorAction::SelectNode(node.id()));
                                     }
                                 }
                             });
@@ -870,14 +1869,62 @@ impl EditPdfApp {
                 }
             });
 
-        if let Some(node_id) = clicked_node {
-            self.selected_node = Some(node_id);
+        if let Some(act) = action {
+            match act {
+                InspectorAction::SelectNode(node_id) => {
+                    self.selected_node = Some(node_id);
+                    self.invalidate_live_overlay();
+                }
+                InspectorAction::ApplyScale { scale_x, scale_y } => {
+                    if let (Some(page_index), Some(node_id)) =
+                        (self.active_page_index(), self.selected_node)
+                        && let Some(page_id) = self
+                            .document
+                            .as_ref()
+                            .and_then(|d| d.pages.get(page_index).map(|p| p.id))
+                    {
+                        self.execute_command(
+                            Box::new(ResizeNodeCommand::new(page_id, node_id, scale_x, scale_y)),
+                            false,
+                            Some("Scala applicata"),
+                        );
+                    }
+                }
+                InspectorAction::DeleteSelected => {
+                    self.delete_selected_node();
+                }
+                InspectorAction::ReplaceSelectedImage => {
+                    self.replace_selected_image_dialog();
+                }
+                InspectorAction::CropSelectedImage(clip_path) => {
+                    if let (Some(page_index), Some(node_id)) =
+                        (self.active_page_index(), self.selected_node)
+                        && let Some(page_id) = self
+                            .document
+                            .as_ref()
+                            .and_then(|d| d.pages.get(page_index).map(|p| p.id))
+                    {
+                        let msg = if clip_path.is_some() {
+                            "Ritaglio immagine applicato (10%)"
+                        } else {
+                            "Ritaglio immagine rimosso"
+                        };
+                        self.execute_command(
+                            Box::new(CropImageCommand::new(page_id, node_id, clip_path)),
+                            false,
+                            Some(msg),
+                        );
+                    }
+                }
+            }
         }
     }
 
     fn render_central_canvas(&mut self, ui: &mut egui::Ui) {
         let ctx = ui.ctx().clone();
-        let mut clicked_node: Option<Option<NodeId>> = None;
+        let mut pending_extract_page: Option<usize> = None;
+        let mut new_selected_node: Option<Option<NodeId>> = None;
+        let mut pending_move: Option<(PageId, NodeId, f64, f64)> = None;
 
         egui::CentralPanel::default().show(ui, |ui| {
             if self.document.is_none() {
@@ -931,6 +1978,7 @@ impl EditPdfApp {
             if self.inspector_mode {
                 self.ensure_scene_graph_extracted(page_index);
             }
+            self.update_live_overlay_if_needed(&ctx);
 
             let target_bucket = quantized_zoom_bucket(self.zoom_percent);
             let scale = self.zoom_percent / 100.0;
@@ -940,6 +1988,7 @@ impl EditPdfApp {
             };
             let page_id = page.id;
             let media_box = page.media_box;
+            let page_is_pristine = page.state == PageState::Pristine;
             let page_w = media_box.width().max(1.0) as f32;
             let page_h = media_box.height().max(1.0) as f32;
             let display_size = egui::vec2(page_w * scale, page_h * scale);
@@ -947,12 +1996,16 @@ impl EditPdfApp {
             let texture_id = self
                 .find_best_page_texture(page_id, target_bucket)
                 .map(egui::TextureHandle::id);
+            let live_overlay_tex_id = self
+                .live_overlay_texture
+                .as_ref()
+                .map(egui::TextureHandle::id);
 
             egui::ScrollArea::both().show(ui, |ui| {
                 ui.vertical_centered(|ui| {
                     ui.add_space(16.0);
                     let (page_rect, response) =
-                        ui.allocate_exact_size(display_size, egui::Sense::click());
+                        ui.allocate_exact_size(display_size, egui::Sense::click_and_drag());
 
                     let painter = ui.painter();
 
@@ -964,16 +2017,13 @@ impl EditPdfApp {
                         egui::Color32::from_rgba_unmultiplied(0, 0, 0, 40),
                     );
 
-                    // White page background or rendered raster tile.
+                    // Layer 1: White page background + hayro raster tile.
                     painter.rect_filled(page_rect, 0.0, egui::Color32::WHITE);
                     if let Some(tex_id) = texture_id {
                         painter.image(
                             tex_id,
                             page_rect,
-                            egui::Rect::from_min_max(
-                                egui::pos2(0.0, 0.0),
-                                egui::pos2(1.0, 1.0),
-                            ),
+                            egui::Rect::from_min_max(egui::pos2(0.0, 0.0), egui::pos2(1.0, 1.0)),
                             egui::Color32::WHITE,
                         );
                     } else {
@@ -983,6 +2033,16 @@ impl EditPdfApp {
                             "Rendering pagina...",
                             egui::FontId::proportional(15.0),
                             egui::Color32::from_gray(120),
+                        );
+                    }
+
+                    // Layer 2: Live overlay for dirty and active selected nodes.
+                    if let Some(overlay_id) = live_overlay_tex_id {
+                        painter.image(
+                            overlay_id,
+                            page_rect,
+                            egui::Rect::from_min_max(egui::pos2(0.0, 0.0), egui::pos2(1.0, 1.0)),
+                            egui::Color32::WHITE,
                         );
                     }
 
@@ -1002,7 +2062,7 @@ impl EditPdfApp {
                             let base_color = node_overlay_color(node);
                             let is_selected = self.selected_node == Some(node.id());
                             let fill_alpha = if is_selected { 52 } else { 26 };
-                            let stroke_width = if is_selected { 2.6 } else { 1.2 };
+                            let stroke_width: f32 = if is_selected { 2.6 } else { 1.2 };
                             let stroke_color = if is_selected {
                                 brighten_color(base_color)
                             } else {
@@ -1019,24 +2079,140 @@ impl EditPdfApp {
                                     fill_alpha,
                                 ),
                             );
-                            painter.rect_stroke(
-                                screen_rect,
-                                0.0,
-                                egui::Stroke::new(stroke_width, stroke_color),
-                                egui::StrokeKind::Inside,
-                            );
+                            if node.is_dirty() {
+                                draw_dashed_rect(
+                                    painter,
+                                    screen_rect,
+                                    egui::Stroke::new(
+                                        stroke_width.max(1.8),
+                                        egui::Color32::from_rgb(217, 119, 6),
+                                    ),
+                                    6.0,
+                                    4.0,
+                                );
+                            } else {
+                                painter.rect_stroke(
+                                    screen_rect,
+                                    0.0,
+                                    egui::Stroke::new(stroke_width, stroke_color),
+                                    egui::StrokeKind::Inside,
+                                );
+                            }
                         }
 
-                        if response.clicked()
-                            && let Some(pointer_pos) = response.interact_pointer_pos()
-                        {
-                            let hit = page.nodes.iter().rev().find_map(|node| {
+                        if !page.removed_origins.is_empty() {
+                            draw_dashed_rect(
+                                painter,
+                                page_rect.shrink(2.0),
+                                egui::Stroke::new(1.2, egui::Color32::from_rgb(217, 119, 6)),
+                                8.0,
+                                5.0,
+                            );
+                        }
+                    } else if let Some(selected_id) = self.selected_node
+                        && let Some(bounds) = page.node(selected_id).and_then(SceneNode::bounds)
+                    {
+                        let screen_rect = page_rect_to_screen(bounds, media_box, page_rect);
+                        painter.rect_stroke(
+                            screen_rect,
+                            0.0,
+                            egui::Stroke::new(1.8, egui::Color32::from_rgb(37, 99, 235)),
+                            egui::StrokeKind::Inside,
+                        );
+                    }
+
+                    // Click to select (extracting scene graph automatically on demand).
+                    if response.clicked()
+                        && let Some(pointer_pos) = response.interact_pointer_pos()
+                    {
+                        if page_is_pristine {
+                            pending_extract_page = Some(page_index);
+                        }
+                        let hit = page.nodes.iter().rev().find_map(|node| {
+                            let bounds = node.bounds()?;
+                            let screen_rect = page_rect_to_screen(bounds, media_box, page_rect);
+                            screen_rect.contains(pointer_pos).then_some(node.id())
+                        });
+                        new_selected_node = Some(hit);
+                    }
+
+                    // Drag-to-move interaction.
+                    if response.drag_started()
+                        && let Some(start_pos) = response.interact_pointer_pos()
+                    {
+                        if page_is_pristine {
+                            pending_extract_page = Some(page_index);
+                        }
+                        let hit_node = self
+                            .selected_node
+                            .and_then(|id| {
+                                let node = page.node(id)?;
                                 let bounds = node.bounds()?;
-                                let screen_rect =
-                                    page_rect_to_screen(bounds, media_box, page_rect);
-                                screen_rect.contains(pointer_pos).then_some(node.id())
+                                let screen_rect = page_rect_to_screen(bounds, media_box, page_rect);
+                                screen_rect
+                                    .contains(start_pos)
+                                    .then_some((node.id(), bounds))
+                            })
+                            .or_else(|| {
+                                page.nodes.iter().rev().find_map(|node| {
+                                    let bounds = node.bounds()?;
+                                    let screen_rect =
+                                        page_rect_to_screen(bounds, media_box, page_rect);
+                                    screen_rect
+                                        .contains(start_pos)
+                                        .then_some((node.id(), bounds))
+                                })
                             });
-                            clicked_node = Some(hit);
+
+                        if let Some((node_id, origin_bounds)) = hit_node {
+                            self.drag_state = Some(DragState {
+                                page_id,
+                                node_id,
+                                start_pointer: start_pos,
+                                current_pointer: start_pos,
+                                origin_bounds,
+                            });
+                            new_selected_node = Some(Some(node_id));
+                        }
+                    }
+
+                    if response.dragged()
+                        && let Some(drag) = self.drag_state.as_mut()
+                    {
+                        if let Some(pos) = response.interact_pointer_pos() {
+                            drag.current_pointer = pos;
+                        }
+                        let delta = drag.current_pointer - drag.start_pointer;
+                        let preview_rect =
+                            page_rect_to_screen(drag.origin_bounds, media_box, page_rect)
+                                .translate(delta);
+                        painter.rect_filled(
+                            preview_rect,
+                            0.0,
+                            egui::Color32::from_rgba_unmultiplied(37, 99, 235, 36),
+                        );
+                        draw_dashed_rect(
+                            painter,
+                            preview_rect,
+                            egui::Stroke::new(2.0, egui::Color32::from_rgb(37, 99, 235)),
+                            6.0,
+                            4.0,
+                        );
+                    }
+
+                    if response.drag_stopped()
+                        && let Some(drag) = self.drag_state.take()
+                    {
+                        let end_pos = response
+                            .interact_pointer_pos()
+                            .unwrap_or(drag.current_pointer);
+                        let dx_screen = end_pos.x - drag.start_pointer.x;
+                        let dy_screen = end_pos.y - drag.start_pointer.y;
+                        let pts_per_px = f64::from(100.0 / self.zoom_percent.max(1.0));
+                        let dx_pt = f64::from(dx_screen) * pts_per_px;
+                        let dy_pt = f64::from(dy_screen) * pts_per_px;
+                        if dx_pt.abs() > 0.5 || dy_pt.abs() > 0.5 {
+                            pending_move = Some((drag.page_id, drag.node_id, dx_pt, dy_pt));
                         }
                     }
 
@@ -1045,8 +2221,21 @@ impl EditPdfApp {
             });
         });
 
-        if let Some(hit) = clicked_node {
+        if let Some(idx) = pending_extract_page {
+            self.ensure_scene_graph_extracted(idx);
+        }
+        if let Some(hit) = new_selected_node
+            && self.selected_node != hit
+        {
             self.selected_node = hit;
+            self.invalidate_live_overlay();
+        }
+        if let Some((page_id, node_id, dx, dy)) = pending_move {
+            self.execute_command(
+                Box::new(MoveNodeCommand::new(page_id, node_id, dx, dy)),
+                false,
+                Some("Oggetto spostato"),
+            );
         }
     }
 }
@@ -1055,13 +2244,22 @@ impl eframe::App for EditPdfApp {
     fn ui(&mut self, ui: &mut egui::Ui, _frame: &mut eframe::Frame) {
         let ctx = ui.ctx().clone();
         self.poll_render_worker(&ctx);
+        self.handle_keyboard_shortcuts(&ctx);
         self.render_top_ribbon(ui);
         self.render_bottom_status_bar(ui);
         self.render_left_thumbnails(ui);
         self.render_right_inspector(ui);
         self.render_central_canvas(ui);
         self.render_password_modal(&ctx);
+        self.render_signature_warning_modal(&ctx);
     }
+}
+
+fn display_file_name(path: &Path) -> String {
+    path.file_name().map_or_else(
+        || path.display().to_string(),
+        |n| n.to_string_lossy().into_owned(),
+    )
 }
 
 fn quantized_zoom_bucket(zoom_percent: f32) -> u32 {
@@ -1085,11 +2283,7 @@ fn upload_tile_texture(
     ctx.load_texture(name, image, egui::TextureOptions::LINEAR)
 }
 
-fn page_rect_to_screen(
-    bounds: kurbo::Rect,
-    media_box: kurbo::Rect,
-    screen_page_rect: egui::Rect,
-) -> egui::Rect {
+fn page_rect_to_screen(bounds: Rect, media_box: Rect, screen_page_rect: egui::Rect) -> egui::Rect {
     let page_w = media_box.width().max(1.0) as f32;
     let page_h = media_box.height().max(1.0) as f32;
     let scale_x = screen_page_rect.width() / page_w;
@@ -1104,6 +2298,70 @@ fn page_rect_to_screen(
         egui::pos2(x0.min(x1), y0.min(y1)),
         egui::pos2(x0.max(x1), y0.max(y1)),
     )
+}
+
+fn draw_dashed_rect(
+    painter: &egui::Painter,
+    rect: egui::Rect,
+    stroke: egui::Stroke,
+    dash: f32,
+    gap: f32,
+) {
+    draw_dashed_segment(
+        painter,
+        rect.left_top(),
+        rect.right_top(),
+        stroke,
+        dash,
+        gap,
+    );
+    draw_dashed_segment(
+        painter,
+        rect.right_top(),
+        rect.right_bottom(),
+        stroke,
+        dash,
+        gap,
+    );
+    draw_dashed_segment(
+        painter,
+        rect.right_bottom(),
+        rect.left_bottom(),
+        stroke,
+        dash,
+        gap,
+    );
+    draw_dashed_segment(
+        painter,
+        rect.left_bottom(),
+        rect.left_top(),
+        stroke,
+        dash,
+        gap,
+    );
+}
+
+fn draw_dashed_segment(
+    painter: &egui::Painter,
+    start: egui::Pos2,
+    end: egui::Pos2,
+    stroke: egui::Stroke,
+    dash: f32,
+    gap: f32,
+) {
+    let delta = end - start;
+    let len = delta.length();
+    if len <= f32::EPSILON {
+        return;
+    }
+    let dir = delta / len;
+    let step = (dash + gap).max(1.0);
+    let mut dist = 0.0_f32;
+    while dist < len {
+        let seg_end = (dist + dash).min(len);
+        painter.line_segment([start + dir * dist, start + dir * seg_end], stroke);
+        dist += step;
+    }
 }
 
 fn node_overlay_color(node: &SceneNode) -> egui::Color32 {
@@ -1122,6 +2380,50 @@ fn brighten_color(color: egui::Color32) -> egui::Color32 {
         color.g().saturating_add(45),
         color.b().saturating_add(45),
     )
+}
+
+fn parse_jpeg_dimensions(data: &[u8]) -> Option<(u32, u32)> {
+    if data.len() < 4 || data[0] != 0xFF || data[1] != 0xD8 {
+        return None;
+    }
+    let mut i = 2;
+    while i + 9 < data.len() {
+        if data[i] != 0xFF {
+            i += 1;
+            continue;
+        }
+        let marker = data[i + 1];
+        if marker == 0xD8 || marker == 0xD9 || marker == 0x00 || (0xD0..=0xD7).contains(&marker) {
+            i += 2;
+            continue;
+        }
+        let len = u16::from_be_bytes([data[i + 2], data[i + 3]]) as usize;
+        if len < 2 || i + 2 + len > data.len() {
+            return None;
+        }
+        if matches!(
+            marker,
+            0xC0 | 0xC1
+                | 0xC2
+                | 0xC3
+                | 0xC5
+                | 0xC6
+                | 0xC7
+                | 0xC9
+                | 0xCA
+                | 0xCB
+                | 0xCD
+                | 0xCE
+                | 0xCF
+        ) && len >= 7
+        {
+            let height = u16::from_be_bytes([data[i + 5], data[i + 6]]) as u32;
+            let width = u16::from_be_bytes([data[i + 7], data[i + 8]]) as u32;
+            return (width > 0 && height > 0).then_some((width, height));
+        }
+        i += 2 + len;
+    }
+    None
 }
 
 fn render_node_extra_details(ui: &mut egui::Ui, node: &SceneNode, doc: &Document) {
@@ -1165,6 +2467,14 @@ fn render_node_extra_details(ui: &mut egui::Ui, node: &SceneNode, doc: &Document
                 ui.label(format!("MIME: {}", res.mime_type));
             }
             ui.label(format!("Opacità: {:.0}%", img.opacity * 100.0));
+            ui.label(format!(
+                "Ritaglio: {}",
+                if img.clip_path.is_some() {
+                    "Attivo"
+                } else {
+                    "No"
+                }
+            ));
         }
         SceneNode::Table(tbl) => {
             ui.label(format!(

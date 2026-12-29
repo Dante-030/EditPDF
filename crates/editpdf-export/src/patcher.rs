@@ -1,8 +1,21 @@
+use std::collections::{HashMap, HashSet};
 use std::path::Path;
+use std::sync::Arc;
 
-use editpdf_model::{Document, Page, PageState, StreamOrigin};
+use editpdf_model::{
+    Color, Document, ImageResourceId, LineCap, LineJoin, Page, PageState, Paint, ResourceStore,
+    SceneNode, StreamOrigin, TableNode, TextBlockNode, VectorPathNode,
+};
+use kurbo::{Affine, BezPath, PathEl, Point, Rect};
+use lopdf::content::{Content as LopdfContent, Operation};
+use lopdf::{Dictionary, Document as LopdfDocument, Object, ObjectId, Stream, dictionary};
+use pdf_writer::types::{LineCapStyle, LineJoinStyle};
+use pdf_writer::{Content as PdfWriterContent, Name, Str};
 
 use crate::error::ExportError;
+
+/// Default PDF Type 1 font resource name registered on dirty pages that contain edited text.
+const DEFAULT_FONT_NAME: &str = "F_EditPdf_Helv";
 
 /// Configuration options controlling how an edited [`Document`] is written back to PDF.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -34,27 +47,540 @@ pub struct SurgicalPatcher;
 
 impl SurgicalPatcher {
     /// Creates a new [`SurgicalPatcher`].
+    #[must_use]
     pub fn new() -> Self {
         Self
     }
 
-    /// Produces a patched content stream for `page` with `origins_to_remove` suppressed.
+    /// Produces a serialized dirty-node content stream fragment for `page`.
     ///
-    /// Full operator parsing and `q`/`Q` state balancing will be implemented in Milestone 2.
+    /// When raw original stream bytes and page resources are available, prefer
+    /// [`Self::patch_content_stream`].
     pub fn patch_page_origins(
         &self,
         page: &Page,
         origins_to_remove: &[StreamOrigin],
     ) -> Result<Vec<u8>, ExportError> {
-        tracing::debug!(
-            origins_count = origins_to_remove.len(),
-            is_dirty = matches!(page.state, PageState::Dirty),
-            "patch_page_origins invoked (Milestone 0 stub)"
-        );
-        Err(ExportError::UnsupportedFeature(
-            "Surgical content-stream patching will be implemented in Milestone 2".into(),
-        ))
+        let empty_resources = ResourceStore::new();
+        let empty_images = HashMap::new();
+        self.patch_content_stream(
+            &[],
+            page,
+            &empty_resources,
+            origins_to_remove,
+            &empty_images,
+            DEFAULT_FONT_NAME,
+        )
     }
+
+    /// Surgically patches `raw_stream` for `page`:
+    /// - Decodes `raw_stream` via `lopdf::content::Content::decode` (empty stream yields no ops).
+    /// - Tracks `q`/`Q` graphics-state depth and sequential drawing-operator indices.
+    /// - Suppresses drawing operators whose index falls within any `origin.op_range` in
+    ///   `origins_to_remove` while preserving untouched operators and balancing `q`/`Q`.
+    /// - Appends `pdf-writer` content operators for every dirty node in `page.nodes`.
+    pub fn patch_content_stream(
+        &self,
+        raw_stream: &[u8],
+        page: &Page,
+        _resources: &ResourceStore,
+        origins_to_remove: &[StreamOrigin],
+        image_names: &HashMap<ImageResourceId, String>,
+        font_name: &str,
+    ) -> Result<Vec<u8>, ExportError> {
+        let mut kept_ops = Vec::new();
+        let mut q_depth: usize = 0;
+
+        if !raw_stream.iter().all(u8::is_ascii_whitespace) {
+            let decoded = LopdfContent::decode(raw_stream).map_err(|err| {
+                ExportError::PatchFailed(format!("failed to decode content stream: {err}"))
+            })?;
+
+            let mut draw_op_index: usize = 0;
+            for op in decoded.operations {
+                match op.operator.as_str() {
+                    "q" => {
+                        q_depth = q_depth.saturating_add(1);
+                        kept_ops.push(op);
+                    }
+                    "Q" => {
+                        q_depth = q_depth.saturating_sub(1);
+                        kept_ops.push(op);
+                    }
+                    operator if is_drawing_operator(operator) => {
+                        let suppressed = is_op_suppressed(draw_op_index, origins_to_remove);
+                        draw_op_index += 1;
+                        if suppressed {
+                            if is_path_painting_operator(operator) {
+                                // Clear the constructed path without painting so it cannot leak
+                                // into subsequent drawing commands.
+                                kept_ops.push(Operation::new("n", Vec::new()));
+                            }
+                        } else {
+                            kept_ops.push(op);
+                        }
+                    }
+                    _ => kept_ops.push(op),
+                }
+            }
+        }
+
+        // Balance any unclosed `q` states before appending freshly serialized dirty nodes.
+        for _ in 0..q_depth {
+            kept_ops.push(Operation::new("Q", Vec::new()));
+        }
+
+        let mut out = if kept_ops.is_empty() {
+            Vec::new()
+        } else {
+            LopdfContent {
+                operations: kept_ops,
+            }
+            .encode()
+            .map_err(|err| {
+                ExportError::PatchFailed(format!("failed to encode patched stream: {err}"))
+            })?
+        };
+
+        let mut appended = PdfWriterContent::new();
+        for node in &page.nodes {
+            serialize_dirty_node(
+                &mut appended,
+                node,
+                Affine::IDENTITY,
+                page.media_box,
+                image_names,
+                font_name,
+            );
+        }
+
+        let appended_bytes = appended.finish().into_vec();
+        if !appended_bytes.is_empty() {
+            if !out.is_empty() && !out.ends_with(b"\n") {
+                out.push(b'\n');
+            }
+            out.extend_from_slice(&appended_bytes);
+        }
+
+        Ok(out)
+    }
+}
+
+fn is_drawing_operator(op: &str) -> bool {
+    matches!(
+        op,
+        "Tj" | "TJ" | "'" | "\"" | "Do" | "S" | "s" | "f" | "F" | "f*" | "B" | "B*" | "b" | "b*"
+    )
+}
+
+fn is_path_painting_operator(op: &str) -> bool {
+    matches!(op, "S" | "s" | "f" | "F" | "f*" | "B" | "B*" | "b" | "b*")
+}
+
+fn is_op_suppressed(draw_op_index: usize, origins_to_remove: &[StreamOrigin]) -> bool {
+    origins_to_remove
+        .iter()
+        .any(|origin| origin.xobject_path.is_empty() && origin.op_range.contains(&draw_op_index))
+}
+
+fn to_pdf_point(pt: Point, media_box: Rect) -> (f32, f32) {
+    ((media_box.x0 + pt.x) as f32, (media_box.y1 - pt.y) as f32)
+}
+
+fn color_to_rgb_f32(color: Color) -> (f32, f32, f32) {
+    (
+        f32::from(color.r) / 255.0,
+        f32::from(color.g) / 255.0,
+        f32::from(color.b) / 255.0,
+    )
+}
+
+fn emit_bez_path(
+    content: &mut PdfWriterContent,
+    path: &BezPath,
+    transform: Affine,
+    media_box: Rect,
+) {
+    let mut current = Point::ZERO;
+    let mut subpath_start = Point::ZERO;
+
+    for el in path.elements() {
+        match *el {
+            PathEl::MoveTo(p) => {
+                let tp = transform * p;
+                let (x, y) = to_pdf_point(tp, media_box);
+                content.move_to(x, y);
+                current = tp;
+                subpath_start = tp;
+            }
+            PathEl::LineTo(p) => {
+                let tp = transform * p;
+                let (x, y) = to_pdf_point(tp, media_box);
+                content.line_to(x, y);
+                current = tp;
+            }
+            PathEl::QuadTo(p1, p2) => {
+                let tp1 = transform * p1;
+                let tp2 = transform * p2;
+                let c1 = Point::new(
+                    current.x + (2.0 / 3.0) * (tp1.x - current.x),
+                    current.y + (2.0 / 3.0) * (tp1.y - current.y),
+                );
+                let c2 = Point::new(
+                    tp2.x + (2.0 / 3.0) * (tp1.x - tp2.x),
+                    tp2.y + (2.0 / 3.0) * (tp1.y - tp2.y),
+                );
+                let (x1, y1) = to_pdf_point(c1, media_box);
+                let (x2, y2) = to_pdf_point(c2, media_box);
+                let (x3, y3) = to_pdf_point(tp2, media_box);
+                content.cubic_to(x1, y1, x2, y2, x3, y3);
+                current = tp2;
+            }
+            PathEl::CurveTo(p1, p2, p3) => {
+                let (x1, y1) = to_pdf_point(transform * p1, media_box);
+                let (x2, y2) = to_pdf_point(transform * p2, media_box);
+                let tp3 = transform * p3;
+                let (x3, y3) = to_pdf_point(tp3, media_box);
+                content.cubic_to(x1, y1, x2, y2, x3, y3);
+                current = tp3;
+            }
+            PathEl::ClosePath => {
+                content.close_path();
+                current = subpath_start;
+            }
+        }
+    }
+}
+
+fn serialize_dirty_node(
+    content: &mut PdfWriterContent,
+    node: &SceneNode,
+    parent_transform: Affine,
+    media_box: Rect,
+    image_names: &HashMap<ImageResourceId, String>,
+    font_name: &str,
+) {
+    match node {
+        SceneNode::VectorPath(v) => {
+            if v.dirty {
+                serialize_vector_path(content, v, parent_transform, media_box);
+            }
+        }
+        SceneNode::TextBlock(tb) => {
+            if tb.dirty {
+                serialize_text_block(content, tb, parent_transform, media_box, font_name);
+            }
+        }
+        SceneNode::Image(img) => {
+            if img.dirty {
+                serialize_image_node(content, img, parent_transform, media_box, image_names);
+            }
+        }
+        SceneNode::Table(table) => {
+            if table.dirty {
+                serialize_table_node(content, table, media_box, font_name);
+            }
+        }
+        SceneNode::Group(group) => {
+            let combined = parent_transform * group.transform;
+            if group.dirty {
+                content.save_state();
+                if let Some(clip) = &group.clip_path {
+                    emit_bez_path(content, clip, combined, media_box);
+                    content.clip_nonzero();
+                    content.end_path();
+                }
+                for child in &group.children {
+                    serialize_node_force(
+                        content,
+                        child,
+                        combined,
+                        media_box,
+                        image_names,
+                        font_name,
+                    );
+                }
+                content.restore_state();
+            } else {
+                for child in &group.children {
+                    serialize_dirty_node(
+                        content,
+                        child,
+                        combined,
+                        media_box,
+                        image_names,
+                        font_name,
+                    );
+                }
+            }
+        }
+    }
+}
+
+fn serialize_node_force(
+    content: &mut PdfWriterContent,
+    node: &SceneNode,
+    parent_transform: Affine,
+    media_box: Rect,
+    image_names: &HashMap<ImageResourceId, String>,
+    font_name: &str,
+) {
+    match node {
+        SceneNode::VectorPath(v) => serialize_vector_path(content, v, parent_transform, media_box),
+        SceneNode::TextBlock(tb) => {
+            serialize_text_block(content, tb, parent_transform, media_box, font_name);
+        }
+        SceneNode::Image(img) => {
+            serialize_image_node(content, img, parent_transform, media_box, image_names);
+        }
+        SceneNode::Table(table) => serialize_table_node(content, table, media_box, font_name),
+        SceneNode::Group(group) => {
+            let combined = parent_transform * group.transform;
+            content.save_state();
+            if let Some(clip) = &group.clip_path {
+                emit_bez_path(content, clip, combined, media_box);
+                content.clip_nonzero();
+                content.end_path();
+            }
+            for child in &group.children {
+                serialize_node_force(content, child, combined, media_box, image_names, font_name);
+            }
+            content.restore_state();
+        }
+    }
+}
+
+fn serialize_vector_path(
+    content: &mut PdfWriterContent,
+    node: &VectorPathNode,
+    parent_transform: Affine,
+    media_box: Rect,
+) {
+    let combined = parent_transform * node.transform;
+    let bez = node.to_bez_path();
+    if bez.elements().is_empty() {
+        return;
+    }
+
+    content.save_state();
+
+    if let Some(clip) = &node.clip_path {
+        emit_bez_path(content, clip, combined, media_box);
+        content.clip_nonzero();
+        content.end_path();
+    }
+
+    if let Some(Paint::Solid(color)) = node.fill {
+        let (r, g, b) = color_to_rgb_f32(color);
+        content.set_fill_rgb(r, g, b);
+    }
+
+    if let Some(stroke) = &node.stroke {
+        let Paint::Solid(color) = stroke.paint;
+        let (r, g, b) = color_to_rgb_f32(color);
+        content.set_stroke_rgb(r, g, b);
+        content.set_line_width(stroke.width.max(0.0) as f32);
+        content.set_line_cap(match stroke.line_cap {
+            LineCap::Butt => LineCapStyle::ButtCap,
+            LineCap::Round => LineCapStyle::RoundCap,
+            LineCap::Square => LineCapStyle::ProjectingSquareCap,
+        });
+        content.set_line_join(match stroke.line_join {
+            LineJoin::Miter => LineJoinStyle::MiterJoin,
+            LineJoin::Round => LineJoinStyle::RoundJoin,
+            LineJoin::Bevel => LineJoinStyle::BevelJoin,
+        });
+        if stroke.miter_limit.is_finite() && stroke.miter_limit > 0.0 {
+            content.set_miter_limit(stroke.miter_limit as f32);
+        }
+        if !stroke.dash_pattern.is_empty() {
+            content.set_dash_pattern(
+                stroke.dash_pattern.iter().map(|&d| d.max(0.0) as f32),
+                stroke.dash_offset.max(0.0) as f32,
+            );
+        }
+    }
+
+    emit_bez_path(content, &bez, combined, media_box);
+
+    match (&node.fill, &node.stroke) {
+        (Some(_), Some(_)) => {
+            content.fill_nonzero_and_stroke();
+        }
+        (Some(_), None) => {
+            content.fill_nonzero();
+        }
+        (None, Some(_)) => {
+            content.stroke();
+        }
+        (None, None) => {
+            content.end_path();
+        }
+    }
+
+    content.restore_state();
+}
+
+fn serialize_text_block(
+    content: &mut PdfWriterContent,
+    node: &TextBlockNode,
+    parent_transform: Affine,
+    media_box: Rect,
+    font_name: &str,
+) {
+    let combined = parent_transform * node.transform;
+    let bbox = combined.transform_rect_bbox(node.bounds);
+
+    content.save_state();
+
+    let mut y_cursor = bbox.y0;
+    for paragraph in &node.paragraphs {
+        y_cursor += f64::from(paragraph.space_before);
+
+        let default_font_size = paragraph
+            .runs
+            .first()
+            .map_or(12.0_f32, |r| r.style.font_size.max(1.0));
+        let default_color = paragraph
+            .runs
+            .first()
+            .map_or(Color::BLACK, |r| r.style.color);
+
+        let full_text: String = paragraph.runs.iter().map(|r| r.text.as_str()).collect();
+        let line_step = f64::from(default_font_size * paragraph.line_height.max(1.0));
+
+        let (r, g, b) = color_to_rgb_f32(default_color);
+        content.set_fill_rgb(r, g, b);
+
+        for line in full_text.split('\n') {
+            let baseline_y = y_cursor + f64::from(default_font_size);
+            if !line.is_empty() {
+                let encoded = encode_winansi(line);
+                let (pdf_x, pdf_y) = to_pdf_point(Point::new(bbox.x0, baseline_y), media_box);
+                content.begin_text();
+                content.set_font(Name(font_name.as_bytes()), default_font_size);
+                content.next_line(pdf_x, pdf_y);
+                content.show(Str(&encoded));
+                content.end_text();
+            }
+            y_cursor += line_step;
+        }
+
+        y_cursor += f64::from(paragraph.space_after);
+    }
+
+    content.restore_state();
+}
+
+fn serialize_image_node(
+    content: &mut PdfWriterContent,
+    node: &editpdf_model::ImageNode,
+    parent_transform: Affine,
+    media_box: Rect,
+    image_names: &HashMap<ImageResourceId, String>,
+) {
+    let Some(img_name) = image_names.get(&node.image_ref) else {
+        return;
+    };
+
+    let combined = parent_transform * node.transform;
+    let [a, b, c, d, e, f] = combined.as_coeffs();
+
+    // Map PDF unit image square [0, 1] x [0, 1] (origin bottom-left) to PDF page user space.
+    let pdf_matrix = [
+        a as f32,
+        (-b) as f32,
+        (-c) as f32,
+        d as f32,
+        (media_box.x0 + e + c) as f32,
+        (media_box.y1 - f - d) as f32,
+    ];
+
+    content.save_state();
+
+    if let Some(clip) = &node.clip_path {
+        emit_bez_path(content, clip, parent_transform, media_box);
+        content.clip_nonzero();
+        content.end_path();
+    }
+
+    content.transform(pdf_matrix);
+    content.x_object(Name(img_name.as_bytes()));
+    content.restore_state();
+}
+
+fn serialize_table_node(
+    content: &mut PdfWriterContent,
+    table: &TableNode,
+    media_box: Rect,
+    font_name: &str,
+) {
+    content.save_state();
+
+    let mut y = table.bounds.y0;
+    for (row_idx, row) in table.cells.iter().enumerate() {
+        let row_h = table.row_heights.get(row_idx).copied().unwrap_or(20.0);
+        let mut x = table.bounds.x0;
+        for (col_idx, cell) in row.iter().enumerate() {
+            let col_w = table.col_widths.get(col_idx).copied().unwrap_or(60.0);
+            let cell_rect = Rect::new(x, y, x + col_w, y + row_h);
+
+            if let Some(fill) = cell.fill {
+                let (r, g, b) = color_to_rgb_f32(fill);
+                let (rx, ry) = to_pdf_point(Point::new(cell_rect.x0, cell_rect.y1), media_box);
+                content.set_fill_rgb(r, g, b);
+                content.rect(rx, ry, cell_rect.width() as f32, cell_rect.height() as f32);
+                content.fill_nonzero();
+            }
+
+            if let Some(border) = &cell.borders.top {
+                let (r, g, b) = color_to_rgb_f32(border.color);
+                let (x0, y0) = to_pdf_point(Point::new(cell_rect.x0, cell_rect.y0), media_box);
+                let (x1, y1) = to_pdf_point(Point::new(cell_rect.x1, cell_rect.y0), media_box);
+                content.set_stroke_rgb(r, g, b);
+                content.set_line_width(border.width.max(0.0) as f32);
+                content.move_to(x0, y0);
+                content.line_to(x1, y1);
+                content.stroke();
+            }
+
+            serialize_text_block(
+                content,
+                &cell.content,
+                Affine::IDENTITY,
+                media_box,
+                font_name,
+            );
+            x += col_w;
+        }
+        y += row_h;
+    }
+
+    content.restore_state();
+}
+
+/// Converts a UTF-8 string into WinAnsi (Windows-1252) bytes for standard Type 1 fonts,
+/// substituting unsupported code points with `'?'`.
+fn encode_winansi(text: &str) -> Vec<u8> {
+    let mut bytes = Vec::with_capacity(text.len());
+    for ch in text.chars() {
+        let b = match ch {
+            '\u{0020}'..='\u{007E}' | '\u{00A0}'..='\u{00FF}' => ch as u8,
+            '\u{20AC}' => 0x80,
+            '\u{2018}' => 0x91,
+            '\u{2019}' => 0x92,
+            '\u{201C}' => 0x93,
+            '\u{201D}' => 0x94,
+            '\u{2022}' => 0x95,
+            '\u{2013}' => 0x96,
+            '\u{2014}' => 0x97,
+            '\u{2122}' => 0x99,
+            '\t' => b' ',
+            _ => b'?',
+        };
+        bytes.push(b);
+    }
+    bytes
 }
 
 /// High-level PDF exporter combining byte-for-byte copying of [`PageState::Pristine`] pages
@@ -64,6 +590,7 @@ pub struct PdfExporter;
 
 impl PdfExporter {
     /// Creates a new [`PdfExporter`].
+    #[must_use]
     pub fn new() -> Self {
         Self
     }
@@ -78,29 +605,237 @@ impl PdfExporter {
             return Err(ExportError::SignatureInvalidationBlocked);
         }
 
-        let pristine_count = doc
-            .pages
-            .iter()
-            .filter(|page| matches!(page.state, PageState::Pristine))
-            .count();
-        let dirty_count = doc
-            .pages
-            .iter()
-            .filter(|page| matches!(page.state, PageState::Dirty))
-            .count();
+        let all_pages_locally_pristine = !doc.source_bytes.is_empty()
+            && doc.pages.iter().enumerate().all(|(i, p)| {
+                p.state == PageState::Pristine
+                    && p.source_page_index == Some(i)
+                    && p.source_bytes_override.is_none()
+                    && p.removed_origins.is_empty()
+            });
 
-        tracing::debug!(
-            total_pages = doc.pages.len(),
-            pristine_count,
-            dirty_count,
-            embed_piece_info = options.embed_piece_info,
-            "export_to_bytes invoked (Milestone 0 stub)"
-        );
+        let mut target_doc = if !doc.source_bytes.is_empty() {
+            LopdfDocument::load_mem(&doc.source_bytes).map_err(|err| {
+                ExportError::PatchFailed(format!("failed to parse source PDF: {err}"))
+            })?
+        } else {
+            create_empty_lopdf_document()
+        };
 
-        Err(ExportError::UnsupportedFeature(
-            "PDF export (pristine byte copy + dirty surgical patch) will be implemented in Milestone 2"
-                .into(),
-        ))
+        let orig_page_ids: Vec<ObjectId> = target_doc.page_iter().collect();
+
+        // Pristine byte-for-byte fast path when structure, order, rotations, and content are unchanged.
+        if all_pages_locally_pristine && orig_page_ids.len() == doc.pages.len() {
+            let rotations_unchanged =
+                doc.pages
+                    .iter()
+                    .zip(orig_page_ids.iter())
+                    .all(|(page, &obj_id)| {
+                        let src_rot = page_rotation_degrees(&target_doc, obj_id);
+                        src_rot == page.rotation.degrees()
+                    });
+            if rotations_unchanged {
+                return Ok(doc.source_bytes.as_ref().clone());
+            }
+        }
+
+        let pages_root_id = target_doc
+            .catalog()
+            .and_then(|c| c.get(b"Pages"))
+            .and_then(Object::as_reference)
+            .map_err(|err| {
+                ExportError::PatchFailed(format!("source PDF is missing /Pages root: {err}"))
+            })?;
+
+        let mut external_cache: HashMap<usize, CachedExternalDoc> = HashMap::new();
+        let mut used_orig_ids: HashSet<ObjectId> = HashSet::new();
+        let mut new_kids: Vec<Object> = Vec::with_capacity(doc.pages.len());
+        let mut page_obj_ids: Vec<ObjectId> = Vec::with_capacity(doc.pages.len());
+
+        for page in &doc.pages {
+            let page_obj_id = if let Some(ext_bytes) = &page.source_bytes_override {
+                let src_idx = page.source_page_index.ok_or_else(|| {
+                    ExportError::PatchFailed(
+                        "merged external page is missing source_page_index".into(),
+                    )
+                })?;
+                let cache_key = Arc::as_ptr(ext_bytes) as usize;
+                let cached = match external_cache.entry(cache_key) {
+                    std::collections::hash_map::Entry::Occupied(entry) => entry.into_mut(),
+                    std::collections::hash_map::Entry::Vacant(entry) => {
+                        let ext_doc = LopdfDocument::load_mem(ext_bytes).map_err(|err| {
+                            ExportError::PatchFailed(format!(
+                                "failed to parse external PDF for merge: {err}"
+                            ))
+                        })?;
+                        let ext_page_ids = ext_doc.page_iter().collect();
+                        entry.insert(CachedExternalDoc {
+                            doc: ext_doc,
+                            page_ids: ext_page_ids,
+                            remapped: HashMap::new(),
+                        })
+                    }
+                };
+                let ext_page_id = *cached.page_ids.get(src_idx).ok_or_else(|| {
+                    ExportError::PatchFailed(format!(
+                        "external PDF page index {src_idx} out of bounds (len {})",
+                        cached.page_ids.len()
+                    ))
+                })?;
+
+                clone_external_page(
+                    &cached.doc,
+                    ext_page_id,
+                    &mut target_doc,
+                    pages_root_id,
+                    &mut cached.remapped,
+                )?
+            } else if let Some(src_idx) = page.source_page_index {
+                let orig_id = *orig_page_ids.get(src_idx).ok_or_else(|| {
+                    ExportError::PatchFailed(format!(
+                        "source page index {src_idx} out of bounds (len {})",
+                        orig_page_ids.len()
+                    ))
+                })?;
+
+                if used_orig_ids.insert(orig_id) {
+                    materialize_inherited_page_attrs(&mut target_doc, orig_id);
+                    if let Ok(dict) = target_doc.get_dictionary_mut(orig_id) {
+                        dict.set("Parent", Object::Reference(pages_root_id));
+                    }
+                    orig_id
+                } else {
+                    let snapshot = target_doc.clone();
+                    let mut remapped = HashMap::new();
+                    clone_external_page(
+                        &snapshot,
+                        orig_id,
+                        &mut target_doc,
+                        pages_root_id,
+                        &mut remapped,
+                    )?
+                }
+            } else {
+                let mb = page.media_box;
+                let page_dict = dictionary! {
+                    "Type" => "Page",
+                    "Parent" => pages_root_id,
+                    "MediaBox" => vec![
+                        Object::Real(mb.x0 as f32),
+                        Object::Real(mb.y0 as f32),
+                        Object::Real(mb.x1 as f32),
+                        Object::Real(mb.y1 as f32),
+                    ],
+                    "Resources" => Dictionary::new(),
+                };
+                target_doc.add_object(page_dict)
+            };
+
+            // Apply page rotation.
+            if let Ok(page_dict) = target_doc.get_dictionary_mut(page_obj_id) {
+                let deg = page.rotation.degrees();
+                if deg == 0 {
+                    page_dict.remove(b"Rotate");
+                } else {
+                    page_dict.set("Rotate", Object::Integer(i64::from(deg)));
+                }
+            }
+
+            new_kids.push(Object::Reference(page_obj_id));
+            page_obj_ids.push(page_obj_id);
+        }
+
+        // Surgically patch dirty pages.
+        let patcher = SurgicalPatcher::new();
+        let mut shared_helv_font_id: Option<ObjectId> = None;
+
+        for (page, &page_obj_id) in doc.pages.iter().zip(page_obj_ids.iter()) {
+            let needs_patch = page.state == PageState::Dirty
+                || !page.removed_origins.is_empty()
+                || page.nodes.iter().any(SceneNode::is_dirty);
+
+            if !needs_patch {
+                continue;
+            }
+
+            let mut dirty_image_ids = Vec::new();
+            let mut has_dirty_text = false;
+            collect_dirty_requirements(
+                &page.nodes,
+                false,
+                &mut dirty_image_ids,
+                &mut has_dirty_text,
+            );
+
+            let mut image_names: HashMap<ImageResourceId, String> = HashMap::new();
+            for img_id in dirty_image_ids {
+                if image_names.contains_key(&img_id) {
+                    continue;
+                }
+                let img_res = doc.resources.image(img_id).ok_or_else(|| {
+                    ExportError::PatchFailed(format!(
+                        "missing ImageResource for {img_id:?} on page {:?}",
+                        page.id
+                    ))
+                })?;
+                let xobj_id = embed_image_xobject(&mut target_doc, img_res)?;
+                let name = format!("Im_EditPdf_{}", img_id.0);
+                target_doc
+                    .add_xobject(page_obj_id, name.as_bytes(), xobj_id)
+                    .map_err(|err| {
+                        ExportError::PatchFailed(format!(
+                            "failed to register image XObject '{name}': {err}"
+                        ))
+                    })?;
+                image_names.insert(img_id, name);
+            }
+
+            if has_dirty_text {
+                let font_id = match shared_helv_font_id {
+                    Some(id) => id,
+                    None => {
+                        let font_dict = dictionary! {
+                            "Type" => "Font",
+                            "Subtype" => "Type1",
+                            "BaseFont" => "Helvetica",
+                            "Encoding" => "WinAnsiEncoding",
+                        };
+                        let id = target_doc.add_object(font_dict);
+                        shared_helv_font_id = Some(id);
+                        id
+                    }
+                };
+                add_font_to_page(&mut target_doc, page_obj_id, DEFAULT_FONT_NAME, font_id)?;
+            }
+
+            let raw_stream = target_doc.get_page_content(page_obj_id);
+            let patched_bytes = patcher.patch_content_stream(
+                &raw_stream,
+                page,
+                &doc.resources,
+                &page.removed_origins,
+                &image_names,
+                DEFAULT_FONT_NAME,
+            )?;
+
+            let stream_id = target_doc.add_object(Stream::new(Dictionary::new(), patched_bytes));
+            let page_dict = target_doc.get_dictionary_mut(page_obj_id).map_err(|err| {
+                ExportError::PatchFailed(format!("failed to update page /Contents: {err}"))
+            })?;
+            page_dict.set("Contents", Object::Reference(stream_id));
+        }
+
+        // Update /Pages root dictionary with the new page list and count.
+        let pages_dict = target_doc
+            .get_dictionary_mut(pages_root_id)
+            .map_err(|err| {
+                ExportError::PatchFailed(format!("failed to update /Pages dictionary: {err}"))
+            })?;
+        pages_dict.set("Kids", Object::Array(new_kids));
+        pages_dict.set("Count", Object::Integer(doc.pages.len() as i64));
+
+        let mut out = Vec::new();
+        target_doc.save_to(&mut out)?;
+        Ok(out)
     }
 
     /// Exports `doc` to `path` on disk, performing an atomic write-and-rename when
@@ -123,9 +858,479 @@ impl PdfExporter {
     }
 }
 
+struct CachedExternalDoc {
+    doc: LopdfDocument,
+    page_ids: Vec<ObjectId>,
+    remapped: HashMap<ObjectId, ObjectId>,
+}
+
+fn create_empty_lopdf_document() -> LopdfDocument {
+    let mut doc = LopdfDocument::with_version("1.7");
+    let pages_id = doc.new_object_id();
+    let pages_dict = dictionary! {
+        "Type" => "Pages",
+        "Kids" => Vec::<Object>::new(),
+        "Count" => 0,
+    };
+    doc.objects.insert(pages_id, Object::Dictionary(pages_dict));
+    let catalog_id = doc.add_object(dictionary! {
+        "Type" => "Catalog",
+        "Pages" => pages_id,
+    });
+    doc.trailer.set("Root", catalog_id);
+    doc
+}
+
+fn page_rotation_degrees(doc: &LopdfDocument, page_id: ObjectId) -> u16 {
+    let mut current = Some(page_id);
+    let mut visited = 0;
+    while let Some(id) = current {
+        if visited > 32 {
+            break;
+        }
+        visited += 1;
+        let Ok(dict) = doc.get_dictionary(id) else {
+            break;
+        };
+        if let Ok(rot) = dict.get(b"Rotate").and_then(Object::as_i64) {
+            return rot.rem_euclid(360) as u16;
+        }
+        current = dict.get(b"Parent").and_then(Object::as_reference).ok();
+    }
+    0
+}
+
+fn materialize_inherited_page_attrs(doc: &mut LopdfDocument, page_id: ObjectId) {
+    let mut inherited_media_box: Option<Object> = None;
+    let mut inherited_resources: Option<Object> = None;
+
+    {
+        let Ok(page_dict) = doc.get_dictionary(page_id) else {
+            return;
+        };
+        let needs_media_box = !page_dict.has(b"MediaBox");
+        let needs_resources = !page_dict.has(b"Resources");
+        if !needs_media_box && !needs_resources {
+            return;
+        }
+
+        let mut parent = page_dict.get(b"Parent").and_then(Object::as_reference).ok();
+        let mut depth = 0;
+        while let Some(pid) = parent {
+            if depth > 32 {
+                break;
+            }
+            depth += 1;
+            let Ok(pdict) = doc.get_dictionary(pid) else {
+                break;
+            };
+            if needs_media_box
+                && inherited_media_box.is_none()
+                && let Ok(mb) = pdict.get(b"MediaBox")
+            {
+                inherited_media_box = Some(mb.clone());
+            }
+            if needs_resources
+                && inherited_resources.is_none()
+                && let Ok(res) = pdict.get(b"Resources")
+            {
+                inherited_resources = Some(res.clone());
+            }
+            parent = pdict.get(b"Parent").and_then(Object::as_reference).ok();
+        }
+    }
+
+    if let Ok(page_dict) = doc.get_dictionary_mut(page_id) {
+        if let Some(mb) = inherited_media_box {
+            page_dict.set("MediaBox", mb);
+        }
+        if let Some(res) = inherited_resources {
+            page_dict.set("Resources", res);
+        }
+    }
+}
+
+fn clone_external_page(
+    src_doc: &LopdfDocument,
+    src_page_id: ObjectId,
+    dst_doc: &mut LopdfDocument,
+    dst_pages_root_id: ObjectId,
+    remapped: &mut HashMap<ObjectId, ObjectId>,
+) -> Result<ObjectId, ExportError> {
+    let src_page_dict = src_doc.get_dictionary(src_page_id).map_err(|err| {
+        ExportError::PatchFailed(format!("external page {src_page_id:?} not found: {err}"))
+    })?;
+
+    // Collect inherited /MediaBox and /Resources from external ancestors before detaching /Parent.
+    let mut inherited_media_box: Option<Object> = None;
+    let mut inherited_resources: Option<Object> = None;
+    if !src_page_dict.has(b"MediaBox") || !src_page_dict.has(b"Resources") {
+        let mut parent = src_page_dict
+            .get(b"Parent")
+            .and_then(Object::as_reference)
+            .ok();
+        let mut depth = 0;
+        while let Some(pid) = parent {
+            if depth > 32 {
+                break;
+            }
+            depth += 1;
+            let Ok(pdict) = src_doc.get_dictionary(pid) else {
+                break;
+            };
+            if !src_page_dict.has(b"MediaBox")
+                && inherited_media_box.is_none()
+                && let Ok(mb) = pdict.get(b"MediaBox")
+            {
+                inherited_media_box = Some(mb.clone());
+            }
+            if !src_page_dict.has(b"Resources")
+                && inherited_resources.is_none()
+                && let Ok(res) = pdict.get(b"Resources")
+            {
+                inherited_resources = Some(res.clone());
+            }
+            parent = pdict.get(b"Parent").and_then(Object::as_reference).ok();
+        }
+    }
+
+    let new_page_id = dst_doc.new_object_id();
+    // Reserve new_page_id so self/cyclic references resolve to it.
+    remapped.insert(src_page_id, new_page_id);
+
+    let mut cloned_dict = Dictionary::new();
+    for (key, value) in src_page_dict {
+        if key == b"Parent" {
+            continue;
+        }
+        let cloned_val =
+            clone_object_recursive(src_doc, value, dst_doc, dst_pages_root_id, remapped);
+        cloned_dict.set(key.clone(), cloned_val);
+    }
+
+    if let Some(mb) = inherited_media_box {
+        let cloned_mb = clone_object_recursive(src_doc, &mb, dst_doc, dst_pages_root_id, remapped);
+        cloned_dict.set("MediaBox", cloned_mb);
+    }
+    if let Some(res) = inherited_resources {
+        let cloned_res =
+            clone_object_recursive(src_doc, &res, dst_doc, dst_pages_root_id, remapped);
+        cloned_dict.set("Resources", cloned_res);
+    }
+
+    cloned_dict.set("Parent", Object::Reference(dst_pages_root_id));
+    dst_doc
+        .objects
+        .insert(new_page_id, Object::Dictionary(cloned_dict));
+
+    Ok(new_page_id)
+}
+
+fn clone_object_recursive(
+    src_doc: &LopdfDocument,
+    obj: &Object,
+    dst_doc: &mut LopdfDocument,
+    dst_pages_root_id: ObjectId,
+    remapped: &mut HashMap<ObjectId, ObjectId>,
+) -> Object {
+    match obj {
+        Object::Reference(src_id) => {
+            if let Some(&dst_id) = remapped.get(src_id) {
+                return Object::Reference(dst_id);
+            }
+            let Some(referenced) = src_doc.objects.get(src_id) else {
+                return Object::Null;
+            };
+            // Never pull in the external document's /Pages tree.
+            if let Ok(dict) = referenced.as_dict()
+                && dict.has_type(b"Pages")
+            {
+                return Object::Reference(dst_pages_root_id);
+            }
+
+            let dst_id = dst_doc.new_object_id();
+            remapped.insert(*src_id, dst_id);
+            let cloned =
+                clone_object_recursive(src_doc, referenced, dst_doc, dst_pages_root_id, remapped);
+            dst_doc.objects.insert(dst_id, cloned);
+            Object::Reference(dst_id)
+        }
+        Object::Array(items) => Object::Array(
+            items
+                .iter()
+                .map(|item| {
+                    clone_object_recursive(src_doc, item, dst_doc, dst_pages_root_id, remapped)
+                })
+                .collect(),
+        ),
+        Object::Dictionary(dict) => {
+            let mut new_dict = Dictionary::new();
+            for (k, v) in dict {
+                if k == b"Parent" {
+                    continue;
+                }
+                let cloned_v =
+                    clone_object_recursive(src_doc, v, dst_doc, dst_pages_root_id, remapped);
+                new_dict.set(k.clone(), cloned_v);
+            }
+            Object::Dictionary(new_dict)
+        }
+        Object::Stream(stream) => {
+            let mut new_dict = Dictionary::new();
+            for (k, v) in &stream.dict {
+                let cloned_v =
+                    clone_object_recursive(src_doc, v, dst_doc, dst_pages_root_id, remapped);
+                new_dict.set(k.clone(), cloned_v);
+            }
+            let mut new_stream = Stream::new(new_dict, stream.content.clone());
+            new_stream.allows_compression = stream.allows_compression;
+            Object::Stream(new_stream)
+        }
+        other => other.clone(),
+    }
+}
+
+fn collect_dirty_requirements(
+    nodes: &[SceneNode],
+    parent_dirty: bool,
+    image_ids: &mut Vec<ImageResourceId>,
+    has_dirty_text: &mut bool,
+) {
+    for node in nodes {
+        let is_dirty = parent_dirty || node.is_dirty();
+        match node {
+            SceneNode::Image(img) if is_dirty => image_ids.push(img.image_ref),
+            SceneNode::TextBlock(_) if is_dirty => *has_dirty_text = true,
+            SceneNode::Table(_) if is_dirty => *has_dirty_text = true,
+            SceneNode::Group(group) => {
+                collect_dirty_requirements(&group.children, is_dirty, image_ids, has_dirty_text);
+            }
+            _ => {}
+        }
+    }
+}
+
+fn embed_image_xobject(
+    doc: &mut LopdfDocument,
+    img: &editpdf_model::ImageResource,
+) -> Result<ObjectId, ExportError> {
+    let is_jpeg = img.mime_type == "image/jpeg"
+        || (img.data.len() >= 2 && img.data[0] == 0xFF && img.data[1] == 0xD8);
+
+    if is_jpeg {
+        let dict = dictionary! {
+            "Type" => "XObject",
+            "Subtype" => "Image",
+            "Width" => i64::from(img.width),
+            "Height" => i64::from(img.height),
+            "ColorSpace" => "DeviceRGB",
+            "BitsPerComponent" => 8,
+            "Filter" => "DCTDecode",
+        };
+        let stream = Stream::new(dict, img.data.as_ref().clone()).with_compression(false);
+        return Ok(doc.add_object(stream));
+    }
+
+    if img.mime_type == "image/jp2" {
+        let dict = dictionary! {
+            "Type" => "XObject",
+            "Subtype" => "Image",
+            "Width" => i64::from(img.width),
+            "Height" => i64::from(img.height),
+            "ColorSpace" => "DeviceRGB",
+            "BitsPerComponent" => 8,
+            "Filter" => "JPXDecode",
+        };
+        let stream = Stream::new(dict, img.data.as_ref().clone()).with_compression(false);
+        return Ok(doc.add_object(stream));
+    }
+
+    if img.mime_type == "image/x-raw-rgb" {
+        let dict = dictionary! {
+            "Type" => "XObject",
+            "Subtype" => "Image",
+            "Width" => i64::from(img.width),
+            "Height" => i64::from(img.height),
+            "ColorSpace" => "DeviceRGB",
+            "BitsPerComponent" => 8,
+        };
+        let stream = Stream::new(dict, img.data.as_ref().clone());
+        return Ok(doc.add_object(stream));
+    }
+
+    if img.mime_type == "image/x-raw-rgba" {
+        let pixel_count = (img.width as usize).saturating_mul(img.height as usize);
+        let expected_len = pixel_count.saturating_mul(4);
+        if img.data.len() < expected_len {
+            return Err(ExportError::PatchFailed(format!(
+                "raw RGBA image buffer too short: expected {expected_len}, got {}",
+                img.data.len()
+            )));
+        }
+
+        let mut rgb = Vec::with_capacity(pixel_count * 3);
+        let mut alpha = Vec::with_capacity(pixel_count);
+        for chunk in img.data[..expected_len].as_chunks::<4>().0 {
+            rgb.push(chunk[0]);
+            rgb.push(chunk[1]);
+            rgb.push(chunk[2]);
+            alpha.push(chunk[3]);
+        }
+
+        let smask_dict = dictionary! {
+            "Type" => "XObject",
+            "Subtype" => "Image",
+            "Width" => i64::from(img.width),
+            "Height" => i64::from(img.height),
+            "ColorSpace" => "DeviceGray",
+            "BitsPerComponent" => 8,
+        };
+        let smask_id = doc.add_object(Stream::new(smask_dict, alpha));
+
+        let dict = dictionary! {
+            "Type" => "XObject",
+            "Subtype" => "Image",
+            "Width" => i64::from(img.width),
+            "Height" => i64::from(img.height),
+            "ColorSpace" => "DeviceRGB",
+            "BitsPerComponent" => 8,
+            "SMask" => smask_id,
+        };
+        return Ok(doc.add_object(Stream::new(dict, rgb)));
+    }
+
+    Err(ExportError::UnsupportedFeature(format!(
+        "unsupported image MIME type '{}' for PDF embedding; provide JPEG, JP2, or raw RGB/RGBA",
+        img.mime_type
+    )))
+}
+
+fn add_font_to_page(
+    doc: &mut LopdfDocument,
+    page_id: ObjectId,
+    font_name: &str,
+    font_obj_id: ObjectId,
+) -> Result<(), ExportError> {
+    let font_dict_ref: Option<ObjectId> = {
+        let resources = doc
+            .get_or_create_resources(page_id)
+            .and_then(Object::as_dict_mut)
+            .map_err(|err| {
+                ExportError::PatchFailed(format!("failed to access page /Resources: {err}"))
+            })?;
+
+        if !resources.has(b"Font") {
+            resources.set("Font", Dictionary::new());
+        }
+
+        match resources.get(b"Font") {
+            Ok(Object::Reference(id)) => Some(*id),
+            _ => None,
+        }
+    };
+
+    if let Some(mut font_dict_id) = font_dict_ref {
+        while let Ok(Object::Reference(next_id)) = doc.get_object(font_dict_id) {
+            font_dict_id = *next_id;
+        }
+        let font_dict = doc.get_dictionary_mut(font_dict_id).map_err(|err| {
+            ExportError::PatchFailed(format!("failed to resolve /Font dictionary: {err}"))
+        })?;
+        font_dict.set(font_name.as_bytes(), Object::Reference(font_obj_id));
+    } else {
+        let resources = doc
+            .get_or_create_resources(page_id)
+            .and_then(Object::as_dict_mut)
+            .map_err(|err| {
+                ExportError::PatchFailed(format!("failed to access page /Resources: {err}"))
+            })?;
+        let font_dict = resources
+            .get_mut(b"Font")
+            .and_then(Object::as_dict_mut)
+            .map_err(|err| {
+                ExportError::PatchFailed(format!("failed to access /Font dictionary: {err}"))
+            })?;
+        font_dict.set(font_name.as_bytes(), Object::Reference(font_obj_id));
+    }
+
+    Ok(())
+}
+
 #[cfg(test)]
 mod tests {
+    use editpdf_model::{
+        AddNodeCommand, AnchorPoint, DeleteNodeCommand, DeletePageCommand, EditableSubpath,
+        InsertPageCommand, NodeId, PageId, Paragraph, ReflowMode, ReorderPageCommand,
+        RotatePageCommand, StrokeStyle, TextRun, TextStyle,
+    };
+
     use super::*;
+
+    fn build_sample_pdf_bytes(page_count: usize, with_annots: bool) -> Vec<u8> {
+        let mut pdf = LopdfDocument::with_version("1.7");
+        let pages_id = pdf.new_object_id();
+        let font_id = pdf.add_object(dictionary! {
+            "Type" => "Font",
+            "Subtype" => "Type1",
+            "BaseFont" => "Helvetica",
+        });
+
+        let mut kids = Vec::new();
+        for i in 0..page_count {
+            let stream_text = format!("q\nBT /F1 12 Tf 72 720 Td (Page {}) Tj ET\nQ\n", i + 1);
+            let content_id =
+                pdf.add_object(Stream::new(Dictionary::new(), stream_text.into_bytes()));
+            let resources = dictionary! {
+                "Font" => dictionary! {
+                    "F1" => font_id,
+                },
+            };
+            let mut page_dict = dictionary! {
+                "Type" => "Page",
+                "Parent" => pages_id,
+                "MediaBox" => vec![0.into(), 0.into(), 595.into(), 842.into()],
+                "Resources" => resources,
+                "Contents" => content_id,
+            };
+            if with_annots {
+                let annot_id = pdf.add_object(dictionary! {
+                    "Type" => "Annot",
+                    "Subtype" => "Text",
+                    "Rect" => vec![10.into(), 10.into(), 30.into(), 30.into()],
+                    "Contents" => Object::string_literal("Keep me"),
+                });
+                page_dict.set("Annots", Object::Array(vec![Object::Reference(annot_id)]));
+            }
+            let page_id = pdf.add_object(page_dict);
+            kids.push(Object::Reference(page_id));
+        }
+
+        let pages_dict = dictionary! {
+            "Type" => "Pages",
+            "Kids" => kids,
+            "Count" => page_count as i64,
+        };
+        pdf.objects.insert(pages_id, Object::Dictionary(pages_dict));
+        let catalog_id = pdf.add_object(dictionary! {
+            "Type" => "Catalog",
+            "Pages" => pages_id,
+        });
+        pdf.trailer.set("Root", catalog_id);
+
+        let mut out = Vec::new();
+        pdf.save_to(&mut out).expect("save sample PDF");
+        out
+    }
+
+    fn model_from_sample_pdf(bytes: Vec<u8>, page_count: usize) -> Document {
+        let mut doc = Document::new(Arc::new(bytes));
+        for i in 0..page_count {
+            let page =
+                Page::new_from_source(PageId((i + 1) as u64), i, Rect::new(0.0, 0.0, 595.0, 842.0));
+            doc.pages.push(page);
+        }
+        doc
+    }
 
     #[test]
     fn signature_invalidation_is_blocked_unless_explicitly_allowed() {
@@ -147,9 +1352,155 @@ mod tests {
             allow_invalidate_signatures: true,
             ..SaveOptions::default()
         };
-        let err_allowed = exporter
+        let bytes = exporter
             .export_to_bytes(&doc, &allow_opts)
-            .expect_err("Milestone 0 stub returns UnsupportedFeature once signature check passes");
-        assert!(matches!(err_allowed, ExportError::UnsupportedFeature(_)));
+            .expect("empty document exports cleanly once signature invalidation is allowed");
+        let reloaded = LopdfDocument::load_mem(&bytes).expect("valid PDF");
+        assert_eq!(reloaded.get_pages().len(), 0);
+    }
+
+    #[test]
+    fn pristine_round_trip_returns_identical_bytes() {
+        let orig_bytes = build_sample_pdf_bytes(2, false);
+        let doc = model_from_sample_pdf(orig_bytes.clone(), 2);
+
+        let exporter = PdfExporter::new();
+        let exported = exporter
+            .export_to_bytes(&doc, &SaveOptions::default())
+            .expect("pristine export should succeed");
+
+        assert_eq!(exported, orig_bytes);
+    }
+
+    #[test]
+    fn reorder_rotate_insert_and_delete_produce_valid_pdf() {
+        let orig_bytes = build_sample_pdf_bytes(3, false);
+        let mut doc = model_from_sample_pdf(orig_bytes, 3);
+
+        // Reorder page 0 -> index 2: [P2, P3, P1]
+        doc.execute_command(Box::new(ReorderPageCommand::new(0, 2)))
+            .expect("reorder");
+        // Rotate P2 by 90 deg
+        doc.execute_command(Box::new(RotatePageCommand::new(PageId(2), 1)))
+            .expect("rotate");
+        // Insert blank page at index 1: [P2, Blank, P3, P1]
+        let blank = Page::new_blank(doc.next_page_id(), Rect::new(0.0, 0.0, 612.0, 792.0));
+        doc.execute_command(Box::new(InsertPageCommand::new(1, blank)))
+            .expect("insert blank");
+        // Delete P3 (index 2): [P2, Blank, P1]
+        doc.execute_command(Box::new(DeletePageCommand::new(2)))
+            .expect("delete page");
+
+        let exported = PdfExporter::new()
+            .export_to_bytes(&doc, &SaveOptions::default())
+            .expect("hybrid export should succeed");
+
+        let reloaded = LopdfDocument::load_mem(&exported).expect("reloaded PDF must be valid");
+        let page_ids: Vec<ObjectId> = reloaded.page_iter().collect();
+        assert_eq!(page_ids.len(), 3);
+        assert_eq!(page_rotation_degrees(&reloaded, page_ids[0]), 90);
+        assert_eq!(page_rotation_degrees(&reloaded, page_ids[1]), 0);
+        assert_eq!(page_rotation_degrees(&reloaded, page_ids[2]), 0);
+    }
+
+    #[test]
+    fn dirty_page_patches_stream_and_preserves_annots() {
+        let orig_bytes = build_sample_pdf_bytes(1, true);
+        let mut doc = model_from_sample_pdf(orig_bytes, 1);
+
+        // Seed a node with StreamOrigin pointing to the original `Tj` (draw op 0) and delete it.
+        let existing_node = SceneNode::TextBlock(TextBlockNode {
+            id: NodeId(1),
+            origin: Some(StreamOrigin {
+                content_stream_index: 0,
+                op_range: 0..1,
+                xobject_path: Vec::new(),
+            }),
+            dirty: false,
+            bounds: Rect::new(72.0, 100.0, 200.0, 120.0),
+            transform: Affine::IDENTITY,
+            paragraphs: vec![Paragraph {
+                runs: vec![TextRun {
+                    text: String::from("Page 1"),
+                    style: TextStyle::default(),
+                }],
+                ..Paragraph::default()
+            }],
+            reflow_mode: ReflowMode::AutoWrap,
+        });
+        doc.page_mut(PageId(1)).unwrap().nodes.push(existing_node);
+        doc.execute_command(Box::new(DeleteNodeCommand::new(PageId(1), NodeId(1))))
+            .expect("delete original text node");
+
+        // Add a new VectorPathNode.
+        let rect_node = SceneNode::VectorPath(VectorPathNode {
+            id: doc.next_node_id(),
+            origin: None,
+            dirty: true,
+            subpaths: vec![EditableSubpath {
+                points: vec![
+                    AnchorPoint::corner(Point::new(50.0, 50.0)),
+                    AnchorPoint::corner(Point::new(150.0, 50.0)),
+                    AnchorPoint::corner(Point::new(150.0, 120.0)),
+                    AnchorPoint::corner(Point::new(50.0, 120.0)),
+                ],
+                closed: true,
+            }],
+            fill: Some(Paint::Solid(Color::rgb(255, 0, 0))),
+            stroke: Some(StrokeStyle::default()),
+            transform: Affine::IDENTITY,
+            clip_path: None,
+        });
+        doc.execute_command(Box::new(AddNodeCommand::new(PageId(1), rect_node)))
+            .expect("add vector path");
+
+        // Add a new TextBlockNode.
+        let text_node = SceneNode::TextBlock(TextBlockNode {
+            id: doc.next_node_id(),
+            origin: None,
+            dirty: true,
+            bounds: Rect::new(80.0, 200.0, 300.0, 240.0),
+            transform: Affine::IDENTITY,
+            paragraphs: vec![Paragraph {
+                runs: vec![TextRun {
+                    text: String::from("Edited Hello"),
+                    style: TextStyle::default(),
+                }],
+                ..Paragraph::default()
+            }],
+            reflow_mode: ReflowMode::AutoWrap,
+        });
+        doc.execute_command(Box::new(AddNodeCommand::new(PageId(1), text_node)))
+            .expect("add text block");
+
+        let exported = PdfExporter::new()
+            .export_to_bytes(&doc, &SaveOptions::default())
+            .expect("dirty page export should succeed");
+
+        let reloaded = LopdfDocument::load_mem(&exported).expect("reloaded PDF must be valid");
+        let page_ids: Vec<ObjectId> = reloaded.page_iter().collect();
+        assert_eq!(page_ids.len(), 1);
+
+        // Verify /Annots were preserved.
+        let annots = reloaded
+            .get_page_annotations(page_ids[0])
+            .expect("annotations should exist");
+        assert_eq!(annots.len(), 1);
+
+        // Verify original `Page 1` Tj was suppressed and new `Edited Hello` + path ops are present.
+        let content_bytes = reloaded.get_page_content(page_ids[0]);
+        let content_str = String::from_utf8_lossy(&content_bytes);
+        assert!(
+            !content_str.contains("(Page 1)"),
+            "suppressed original text should be removed, got:\n{content_str}"
+        );
+        assert!(
+            content_str.contains("Edited Hello"),
+            "new text should be present, got:\n{content_str}"
+        );
+        assert!(
+            content_str.contains("B"),
+            "filled+stroked vector path operator should be present, got:\n{content_str}"
+        );
     }
 }

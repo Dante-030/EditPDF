@@ -90,7 +90,8 @@ fn render_page_with_cache<'a>(
         )));
     }
 
-    let max_allowed_scale = (MAX_RENDER_DIMENSION / max_base_dim).min(f32::from(u16::MAX) / max_base_dim);
+    let max_allowed_scale =
+        (MAX_RENDER_DIMENSION / max_base_dim).min(f32::from(u16::MAX) / max_base_dim);
     let clamped_scale = scale.min(max_allowed_scale);
 
     let pixmap_settings = PixmapSettings {
@@ -209,7 +210,10 @@ impl AsyncRenderWorker {
     /// Enqueues a [`RenderRequest`] for background rasterization.
     pub fn request_render(&self, req: RenderRequest) {
         if let Err(err) = self.request_tx.send(req) {
-            tracing::trace!(?err, "failed to enqueue render request; worker disconnected");
+            tracing::trace!(
+                ?err,
+                "failed to enqueue render request; worker disconnected"
+            );
         }
     }
 
@@ -254,6 +258,9 @@ mod tests {
 
         assert!(tile.width > 0);
         assert!(tile.height > 0);
-        assert_eq!(tile.pixels_rgba.len(), (tile.width * tile.height * 4) as usize);
+        assert_eq!(
+            tile.pixels_rgba.len(),
+            (tile.width * tile.height * 4) as usize
+        );
     }
 }

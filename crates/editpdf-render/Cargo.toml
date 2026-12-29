@@ -8,6 +8,8 @@ authors.workspace = true
 [dependencies]
 editpdf-model = { workspace = true }
 hayro = { workspace = true }
+tiny-skia = { workspace = true }
+kurbo = { workspace = true }
 crossbeam-channel = { workspace = true }
 thiserror = { workspace = true }
 tracing = { workspace = true }

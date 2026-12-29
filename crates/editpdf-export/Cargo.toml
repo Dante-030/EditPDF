@@ -7,8 +7,10 @@ authors.workspace = true
 
 [dependencies]
 editpdf-model = { workspace = true }
+lopdf = { workspace = true }
+pdf-writer = { workspace = true }
+kurbo = { workspace = true }
 thiserror = { workspace = true }
-tracing = { workspace = true }
 
 [lints]
 workspace = true

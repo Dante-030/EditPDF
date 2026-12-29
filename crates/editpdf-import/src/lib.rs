@@ -10,9 +10,7 @@ pub use ocr::{OcrProvider, OcrResult};
 
 use std::sync::Arc;
 
-use editpdf_model::{
-    Document, DocumentMetadata, Page, PageId, PageState, Rotation, SecurityState,
-};
+use editpdf_model::{Document, DocumentMetadata, Page, PageId, PageState, Rotation, SecurityState};
 use hayro_interpret::{
     Context, InterpreterCache, InterpreterSettings, RectExt, TransformExt, interpret_page,
 };

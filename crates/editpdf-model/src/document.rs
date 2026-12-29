@@ -184,4 +184,54 @@ impl Document {
     pub fn can_redo(&self) -> bool {
         self.history.can_redo()
     }
+
+    /// Allocates a fresh [`PageId`] greater than any existing page ID in this document.
+    #[must_use]
+    pub fn next_page_id(&self) -> PageId {
+        let max_id = self.pages.iter().map(|p| p.id.0).max().unwrap_or(0);
+        PageId(max_id + 1)
+    }
+
+    /// Allocates a fresh [`NodeId`] greater than any existing node ID across all pages.
+    #[must_use]
+    pub fn next_node_id(&self) -> NodeId {
+        fn max_in_node(node: &SceneNode) -> u64 {
+            let mut max_id = node.id().0;
+            if let SceneNode::Group(group) = node {
+                for child in &group.children {
+                    max_id = max_id.max(max_in_node(child));
+                }
+            }
+            if let SceneNode::Table(table) = node {
+                for row in &table.cells {
+                    for cell in row {
+                        max_id = max_id.max(cell.content.id.0);
+                    }
+                }
+            }
+            max_id
+        }
+
+        let max_id = self
+            .pages
+            .iter()
+            .flat_map(|p| p.nodes.iter())
+            .map(max_in_node)
+            .max()
+            .unwrap_or(0);
+        NodeId(max_id + 1)
+    }
+
+    /// Allocates a fresh [`ImageResourceId`] greater than any existing image resource ID.
+    #[must_use]
+    pub fn next_image_id(&self) -> ImageResourceId {
+        let max_id = self
+            .resources
+            .images
+            .keys()
+            .map(|id| id.0)
+            .max()
+            .unwrap_or(0);
+        ImageResourceId(max_id + 1)
+    }
 }
