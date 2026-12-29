@@ -3,6 +3,7 @@
 pub mod clustering;
 pub mod device;
 pub mod error;
+mod font_meta;
 pub mod ocr;
 pub mod piece_info;
 pub mod tables;
@@ -130,6 +131,17 @@ pub fn extract_page_scene_graph(
     for image in images {
         doc.resources.insert_image(image);
     }
+
+    let active_box = doc.pages[page_index]
+        .crop_box
+        .unwrap_or(doc.pages[page_index].media_box);
+    font_meta::enrich_text_nodes_from_pdf(
+        &doc.source_bytes,
+        password,
+        source_page_index,
+        active_box,
+        &mut nodes,
+    );
 
     cluster_page_nodes(&mut nodes);
     detect_tables(&mut nodes);

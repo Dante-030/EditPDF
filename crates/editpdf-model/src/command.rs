@@ -188,19 +188,21 @@ impl EditCommand for MoveNodeCommand {
                     node_id: self.node_id,
                 })?;
             let prev_dirty = node.is_dirty();
-            let is_hollow_vector = matches!(node, SceneNode::VectorPath(vp) if vp.fill.is_none());
-            let orig_rect = if !prev_dirty && !is_hollow_vector && node.origin().is_some() {
+            let orig_text_rect = if !prev_dirty
+                && matches!(node, SceneNode::TextBlock(_))
+                && node.origin().is_some()
+            {
                 node.bounds()
             } else {
                 None
             };
             node.translate(self.dx, self.dy);
             node.set_dirty(true);
-            (prev_dirty, orig_rect)
+            (prev_dirty, orig_text_rect)
         };
 
         if let Some(rect) = orig_rect {
-            page.redacted_rects.push(rect);
+            page.suppressed_text_rects.push(rect);
             self.added_redacted_rect = true;
         } else {
             self.added_redacted_rect = false;
@@ -228,7 +230,7 @@ impl EditCommand for MoveNodeCommand {
             node.set_dirty(prev_dirty);
         }
         if self.added_redacted_rect {
-            page.redacted_rects.pop();
+            page.suppressed_text_rects.pop();
             self.added_redacted_rect = false;
         }
         if let Some(prev_state) = self.previous_page_state.take() {
@@ -287,8 +289,7 @@ impl EditCommand for DeleteNodeCommand {
         let node = page.nodes.remove(idx);
         let origins = node.collect_origins();
         let origins_count = origins.len();
-        let is_hollow_vector = matches!(&node, SceneNode::VectorPath(vp) if vp.fill.is_none());
-        let orig_rect = if !is_hollow_vector && node.origin().is_some() {
+        let orig_rect = if matches!(&node, SceneNode::TextBlock(_)) && node.origin().is_some() {
             node.bounds()
         } else {
             None
@@ -296,7 +297,7 @@ impl EditCommand for DeleteNodeCommand {
 
         page.removed_origins.extend(origins);
         if let Some(rect) = orig_rect {
-            page.redacted_rects.push(rect);
+            page.suppressed_text_rects.push(rect);
             self.added_redacted_rect = true;
         } else {
             self.added_redacted_rect = false;
@@ -340,7 +341,7 @@ impl EditCommand for DeleteNodeCommand {
         self.added_origins_count = 0;
 
         if self.added_redacted_rect {
-            page.redacted_rects.pop();
+            page.suppressed_text_rects.pop();
             self.added_redacted_rect = false;
         }
 
@@ -1065,7 +1066,7 @@ impl EditCommand for EditTextCommand {
         };
 
         if let Some(rect) = orig_rect {
-            page.redacted_rects.push(rect);
+            page.suppressed_text_rects.push(rect);
             self.added_redacted_rect = true;
         } else {
             self.added_redacted_rect = false;
@@ -1102,7 +1103,7 @@ impl EditCommand for EditTextCommand {
             tb.dirty = prev_dirty;
         }
         if self.added_redacted_rect {
-            page.redacted_rects.pop();
+            page.suppressed_text_rects.pop();
             self.added_redacted_rect = false;
         }
         if let Some(prev_state) = self.previous_page_state.take() {
@@ -1116,16 +1117,18 @@ impl EditCommand for EditTextCommand {
     }
 }
 
-/// Applies a [`TextStyle`] (and optional [`TextAlign`]) across every run of a [`crate::TextBlockNode`].
+/// Applies a [`TextStyle`] (and optional [`TextAlign`] / line height) across every run of a [`crate::TextBlockNode`].
 #[derive(Clone, Debug)]
 pub struct StyleTextCommand {
     pub page_id: PageId,
     pub node_id: NodeId,
     pub new_style: TextStyle,
     pub new_alignment: Option<TextAlign>,
+    pub new_line_height: Option<f32>,
     previous_paragraphs: Option<Vec<Paragraph>>,
     previous_node_dirty: Option<bool>,
     previous_page_state: Option<PageState>,
+    added_suppressed_rect: bool,
 }
 
 impl StyleTextCommand {
@@ -1142,10 +1145,19 @@ impl StyleTextCommand {
             node_id,
             new_style,
             new_alignment,
+            new_line_height: None,
             previous_paragraphs: None,
             previous_node_dirty: None,
             previous_page_state: None,
+            added_suppressed_rect: false,
         }
+    }
+
+    /// Sets an optional paragraph line-height multiplier to apply alongside the text style.
+    #[must_use]
+    pub fn with_line_height(mut self, line_height: Option<f32>) -> Self {
+        self.new_line_height = line_height;
+        self
     }
 }
 
@@ -1156,31 +1168,49 @@ impl EditCommand for StyleTextCommand {
             .ok_or(ModelError::PageNotFound(self.page_id))?;
         let prev_page_state = page.state;
 
-        let node = page
-            .node_mut(self.node_id)
-            .ok_or(ModelError::NodeNotFound {
-                page_id: self.page_id,
-                node_id: self.node_id,
-            })?;
-        let SceneNode::TextBlock(tb) = node else {
-            return Err(ModelError::CommandFailed(format!(
-                "node {:?} is not a TextBlockNode",
-                self.node_id
-            )));
+        let (prev_paragraphs, prev_dirty, orig_rect) = {
+            let node = page
+                .node_mut(self.node_id)
+                .ok_or(ModelError::NodeNotFound {
+                    page_id: self.page_id,
+                    node_id: self.node_id,
+                })?;
+            let SceneNode::TextBlock(tb) = node else {
+                return Err(ModelError::CommandFailed(format!(
+                    "node {:?} is not a TextBlockNode",
+                    self.node_id
+                )));
+            };
+
+            let prev_paragraphs = tb.paragraphs.clone();
+            let prev_dirty = tb.dirty;
+            let orig_rect = if !prev_dirty && tb.origin.is_some() {
+                Some(tb.transform.transform_rect_bbox(tb.bounds))
+            } else {
+                None
+            };
+
+            for paragraph in &mut tb.paragraphs {
+                if let Some(align) = self.new_alignment {
+                    paragraph.alignment = align;
+                }
+                if let Some(lh) = self.new_line_height {
+                    paragraph.line_height = lh;
+                }
+                for run in &mut paragraph.runs {
+                    run.style = self.new_style.clone();
+                }
+            }
+            tb.dirty = true;
+            (prev_paragraphs, prev_dirty, orig_rect)
         };
 
-        let prev_paragraphs = tb.paragraphs.clone();
-        let prev_dirty = tb.dirty;
-
-        for paragraph in &mut tb.paragraphs {
-            if let Some(align) = self.new_alignment {
-                paragraph.alignment = align;
-            }
-            for run in &mut paragraph.runs {
-                run.style = self.new_style.clone();
-            }
+        if let Some(rect) = orig_rect {
+            page.suppressed_text_rects.push(rect);
+            self.added_suppressed_rect = true;
+        } else {
+            self.added_suppressed_rect = false;
         }
-        tb.dirty = true;
         page.mark_dirty();
 
         self.previous_paragraphs = Some(prev_paragraphs);
@@ -1212,6 +1242,10 @@ impl EditCommand for StyleTextCommand {
         if let Some(prev_dirty) = self.previous_node_dirty.take() {
             tb.dirty = prev_dirty;
         }
+        if self.added_suppressed_rect {
+            page.suppressed_text_rects.pop();
+            self.added_suppressed_rect = false;
+        }
         if let Some(prev_state) = self.previous_page_state.take() {
             page.state = prev_state;
         }
@@ -1230,6 +1264,7 @@ struct SavedTextState {
     paragraphs: Vec<Paragraph>,
     node_dirty: bool,
     page_state: PageState,
+    added_suppressed_rect: bool,
 }
 
 /// Atomically replaces text paragraphs across one or more pages/nodes (e.g. "Replace All").
@@ -1261,26 +1296,46 @@ impl EditCommand for ReplaceTextBatchCommand {
                 .ok_or(ModelError::PageNotFound(*page_id))?;
             let prev_page_state = page.state;
 
-            let node = page.node_mut(*node_id).ok_or(ModelError::NodeNotFound {
-                page_id: *page_id,
-                node_id: *node_id,
-            })?;
-            let SceneNode::TextBlock(tb) = node else {
-                return Err(ModelError::CommandFailed(format!(
-                    "node {node_id:?} is not a TextBlockNode"
-                )));
+            let (prev_paragraphs, prev_dirty, orig_rect) = {
+                let node = page.node_mut(*node_id).ok_or(ModelError::NodeNotFound {
+                    page_id: *page_id,
+                    node_id: *node_id,
+                })?;
+                let SceneNode::TextBlock(tb) = node else {
+                    return Err(ModelError::CommandFailed(format!(
+                        "node {node_id:?} is not a TextBlockNode"
+                    )));
+                };
+
+                let prev_paragraphs = tb.paragraphs.clone();
+                let prev_dirty = tb.dirty;
+                let orig_rect = if !prev_dirty && tb.origin.is_some() {
+                    Some(tb.transform.transform_rect_bbox(tb.bounds))
+                } else {
+                    None
+                };
+
+                tb.paragraphs = new_paragraphs.clone();
+                tb.dirty = true;
+                (prev_paragraphs, prev_dirty, orig_rect)
+            };
+
+            let added_suppressed_rect = if let Some(rect) = orig_rect {
+                page.suppressed_text_rects.push(rect);
+                true
+            } else {
+                false
             };
 
             saved.push(SavedTextState {
                 page_id: *page_id,
                 node_id: *node_id,
-                paragraphs: tb.paragraphs.clone(),
-                node_dirty: tb.dirty,
+                paragraphs: prev_paragraphs,
+                node_dirty: prev_dirty,
                 page_state: prev_page_state,
+                added_suppressed_rect,
             });
 
-            tb.paragraphs = new_paragraphs.clone();
-            tb.dirty = true;
             page.mark_dirty();
         }
 
@@ -1309,6 +1364,9 @@ impl EditCommand for ReplaceTextBatchCommand {
 
             tb.paragraphs = state.paragraphs;
             tb.dirty = state.node_dirty;
+            if state.added_suppressed_rect {
+                page.suppressed_text_rects.pop();
+            }
             page.state = state.page_state;
         }
         Ok(())
@@ -1326,6 +1384,7 @@ fn blank_table_cell(width: f64, height: f64, borders: CellBorders) -> TableCell 
         content: TextBlockNode {
             id: NodeId(0),
             origin: None,
+            extra_origins: Vec::new(),
             dirty: true,
             bounds: Rect::new(0.0, 0.0, width, height),
             transform: Affine::IDENTITY,

@@ -165,10 +165,17 @@ pub fn detect_tables(nodes: &mut Vec<SceneNode>) {
 
                 let mut paragraphs = Vec::new();
                 let mut first_origin: Option<StreamOrigin> = None;
+                let mut extra_origins: Vec<StreamOrigin> = Vec::new();
                 for (tb_idx, _) in entries {
                     if let SceneNode::TextBlock(tb) = &nodes[tb_idx] {
-                        if first_origin.is_none() {
-                            first_origin = tb.origin.clone();
+                        for origin in tb.origin.iter().chain(tb.extra_origins.iter()).cloned() {
+                            if first_origin.is_none() {
+                                first_origin = Some(origin);
+                            } else if first_origin.as_ref() != Some(&origin)
+                                && !extra_origins.contains(&origin)
+                            {
+                                extra_origins.push(origin);
+                            }
                         }
                         paragraphs.extend(tb.paragraphs.iter().cloned());
                     }
@@ -181,6 +188,7 @@ pub fn detect_tables(nodes: &mut Vec<SceneNode>) {
                     content: TextBlockNode {
                         id: cell_node_id,
                         origin: first_origin,
+                        extra_origins,
                         dirty: false,
                         bounds: cell_rect,
                         transform: Affine::IDENTITY,
@@ -533,6 +541,7 @@ mod tests {
                 op_range: op_idx..(op_idx + 1),
                 xobject_path: Vec::new(),
             }),
+            extra_origins: Vec::new(),
             dirty: false,
             bounds,
             transform: Affine::IDENTITY,

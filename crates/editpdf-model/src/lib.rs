@@ -4,10 +4,13 @@
 pub mod command;
 pub mod document;
 pub mod error;
+pub mod hit_test;
 pub mod page;
 pub mod scene;
 pub mod table;
 pub mod vector;
+
+pub use hit_test::{hit_test_nodes, hit_test_page, is_text_block_visible, is_vector_path_visible};
 
 pub use command::{
     AddNodeCommand, CropImageCommand, DeleteBezierPointCommand, DeleteNodeCommand,
@@ -47,6 +50,7 @@ mod tests {
                 op_range: origin_op..(origin_op + 3),
                 xobject_path: Vec::new(),
             }),
+            extra_origins: Vec::new(),
             dirty: false,
             bounds: Rect::new(10.0, 20.0, 200.0, 60.0),
             transform: Affine::IDENTITY,

@@ -143,6 +143,7 @@ fn parse_table_node(
                 content: TextBlockNode {
                     id: alloc_id(next_id),
                     origin: None,
+                    extra_origins: Vec::new(),
                     dirty: false,
                     bounds: cell_bounds,
                     transform: Affine::IDENTITY,
@@ -177,26 +178,46 @@ fn parse_text_block_node(
 ) -> Option<TextBlockNode> {
     let bounds = parse_bounds(doc, dict)?;
     let text = dict_get_string(doc, dict, b"Text").unwrap_or_default();
+    let font_family = dict_get_string(doc, dict, b"FontFamily")
+        .filter(|s| !s.is_empty())
+        .unwrap_or_else(|| String::from("Helvetica"));
     let font_size = dict_get_f64(doc, dict, b"FontSize").unwrap_or(12.0) as f32;
     let bold = dict_get_bool(doc, dict, b"Bold").unwrap_or(false);
     let italic = dict_get_bool(doc, dict, b"Italic").unwrap_or(false);
     let underline = dict_get_bool(doc, dict, b"Underline").unwrap_or(false);
+    let strikethrough = dict_get_bool(doc, dict, b"Strikethrough").unwrap_or(false);
+    let letter_spacing = dict_get_f64(doc, dict, b"LetterSpacing").unwrap_or(0.0) as f32;
+    let line_height = dict_get_f64(doc, dict, b"LineHeight").unwrap_or(1.2) as f32;
+    let alignment = match dict_get_string(doc, dict, b"Alignment").as_deref() {
+        Some("Center") => editpdf_model::TextAlign::Center,
+        Some("Right") => editpdf_model::TextAlign::Right,
+        Some("Justify") => editpdf_model::TextAlign::Justify,
+        _ => editpdf_model::TextAlign::Left,
+    };
     let color = dict_get_color(doc, dict, b"Color").unwrap_or(Color::BLACK);
 
     let style = TextStyle {
+        font_family,
         font_size,
         bold,
         italic,
         underline,
+        strikethrough,
         color,
+        letter_spacing,
         ..TextStyle::default()
     };
 
-    let paragraphs = text_to_paragraphs(&text, style);
+    let mut paragraphs = text_to_paragraphs(&text, style);
+    for p in &mut paragraphs {
+        p.alignment = alignment;
+        p.line_height = line_height.max(0.8);
+    }
 
     Some(TextBlockNode {
         id: alloc_id(next_id),
         origin: None,
+        extra_origins: Vec::new(),
         dirty: false,
         bounds,
         transform: Affine::IDENTITY,

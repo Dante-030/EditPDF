@@ -17,7 +17,7 @@ use pdf_writer::{Content as PdfWriterContent, Name, Str};
 use crate::error::ExportError;
 use crate::piece_info::{page_has_piece_info_nodes, write_page_piece_info};
 
-/// Standard Type 1 Helvetica family resource names registered on demand on dirty pages.
+/// Standard Type 1 font resource names registered on demand on dirty pages.
 const DEFAULT_FONT_NAME: &str = "F_EditPdf_Helv";
 const BOLD_FONT_NAME: &str = "F_EditPdf_HelvB";
 const ITALIC_FONT_NAME: &str = "F_EditPdf_HelvI";
@@ -26,40 +26,88 @@ const BOLD_ITALIC_FONT_NAME: &str = "F_EditPdf_HelvBI";
 /// Mapping from embedded non-WinAnsi Unicode characters to `(pdf_font_resource_name, cid)`.
 type CidFontMap = HashMap<char, (String, u16)>;
 
-/// Standard PDF Type 1 Helvetica family variants.
+/// Standard PDF Base-14 font families supported natively without external font files.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
-enum HelvVariant {
-    Regular,
-    Bold,
-    Italic,
-    BoldItalic,
+enum StandardFontFamily {
+    Helvetica,
+    Times,
+    Courier,
 }
 
-impl HelvVariant {
-    const fn from_style(bold: bool, italic: bool) -> Self {
-        match (bold, italic) {
-            (false, false) => Self::Regular,
-            (true, false) => Self::Bold,
-            (false, true) => Self::Italic,
-            (true, true) => Self::BoldItalic,
+impl StandardFontFamily {
+    fn from_family_name(name: &str) -> Self {
+        let lower = name.trim().to_ascii_lowercase();
+        if lower.contains("times")
+            || lower.contains("georgia")
+            || lower.contains("cambria")
+            || lower.contains("garamond")
+            || lower == "serif"
+            || lower.contains("liberation serif")
+            || lower.contains("palatino")
+        {
+            Self::Times
+        } else if lower.contains("courier")
+            || lower.contains("consolas")
+            || lower.contains("mono")
+            || lower.contains("menlo")
+            || lower.contains("fira code")
+            || lower.contains("jetbrains")
+        {
+            Self::Courier
+        } else {
+            Self::Helvetica
+        }
+    }
+}
+
+/// Standard PDF Type 1 Base-14 font family + style variant.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+struct StandardFontVariant {
+    family: StandardFontFamily,
+    bold: bool,
+    italic: bool,
+}
+
+impl StandardFontVariant {
+    fn from_style(style: &TextStyle) -> Self {
+        Self {
+            family: StandardFontFamily::from_family_name(&style.font_family),
+            bold: style.bold,
+            italic: style.italic,
         }
     }
 
     const fn resource_name(self) -> &'static str {
-        match self {
-            Self::Regular => DEFAULT_FONT_NAME,
-            Self::Bold => BOLD_FONT_NAME,
-            Self::Italic => ITALIC_FONT_NAME,
-            Self::BoldItalic => BOLD_ITALIC_FONT_NAME,
+        match (self.family, self.bold, self.italic) {
+            (StandardFontFamily::Helvetica, false, false) => DEFAULT_FONT_NAME,
+            (StandardFontFamily::Helvetica, true, false) => BOLD_FONT_NAME,
+            (StandardFontFamily::Helvetica, false, true) => ITALIC_FONT_NAME,
+            (StandardFontFamily::Helvetica, true, true) => BOLD_ITALIC_FONT_NAME,
+            (StandardFontFamily::Times, false, false) => "F_EditPdf_Times",
+            (StandardFontFamily::Times, true, false) => "F_EditPdf_TimesB",
+            (StandardFontFamily::Times, false, true) => "F_EditPdf_TimesI",
+            (StandardFontFamily::Times, true, true) => "F_EditPdf_TimesBI",
+            (StandardFontFamily::Courier, false, false) => "F_EditPdf_Cour",
+            (StandardFontFamily::Courier, true, false) => "F_EditPdf_CourB",
+            (StandardFontFamily::Courier, false, true) => "F_EditPdf_CourI",
+            (StandardFontFamily::Courier, true, true) => "F_EditPdf_CourBI",
         }
     }
 
     const fn base_font(self) -> &'static str {
-        match self {
-            Self::Regular => "Helvetica",
-            Self::Bold => "Helvetica-Bold",
-            Self::Italic => "Helvetica-Oblique",
-            Self::BoldItalic => "Helvetica-BoldOblique",
+        match (self.family, self.bold, self.italic) {
+            (StandardFontFamily::Helvetica, false, false) => "Helvetica",
+            (StandardFontFamily::Helvetica, true, false) => "Helvetica-Bold",
+            (StandardFontFamily::Helvetica, false, true) => "Helvetica-Oblique",
+            (StandardFontFamily::Helvetica, true, true) => "Helvetica-BoldOblique",
+            (StandardFontFamily::Times, false, false) => "Times-Roman",
+            (StandardFontFamily::Times, true, false) => "Times-Bold",
+            (StandardFontFamily::Times, false, true) => "Times-Italic",
+            (StandardFontFamily::Times, true, true) => "Times-BoldItalic",
+            (StandardFontFamily::Courier, false, false) => "Courier",
+            (StandardFontFamily::Courier, true, false) => "Courier-Bold",
+            (StandardFontFamily::Courier, false, true) => "Courier-Oblique",
+            (StandardFontFamily::Courier, true, true) => "Courier-BoldOblique",
         }
     }
 }
@@ -158,53 +206,19 @@ impl SurgicalPatcher {
         font_name: &str,
         cid_fonts: &CidFontMap,
     ) -> Result<Vec<u8>, ExportError> {
-        let mut kept_ops = Vec::new();
-        let mut q_depth: usize = 0;
-
-        if !raw_stream.iter().all(u8::is_ascii_whitespace) {
-            let decoded = LopdfContent::decode(raw_stream).map_err(|err| {
-                ExportError::PatchFailed(format!("failed to decode content stream: {err}"))
-            })?;
-
-            let mut draw_op_index: usize = 0;
-            for op in decoded.operations {
-                match op.operator.as_str() {
-                    "q" => {
-                        q_depth = q_depth.saturating_add(1);
-                        kept_ops.push(op);
-                    }
-                    "Q" => {
-                        if q_depth > 0 {
-                            q_depth -= 1;
-                            kept_ops.push(op);
-                        }
-                    }
-                    operator if is_drawing_operator(operator) => {
-                        let suppressed = is_op_suppressed(draw_op_index, origins_to_remove);
-                        draw_op_index += 1;
-                        if suppressed {
-                            if is_path_painting_operator(operator) {
-                                // Clear the constructed path without painting so it cannot leak
-                                // into subsequent drawing commands.
-                                kept_ops.push(Operation::new("n", Vec::new()));
-                            }
-                        } else {
-                            kept_ops.push(op);
-                        }
-                    }
-                    _ => kept_ops.push(op),
-                }
-            }
-        }
-
-        // Balance any unclosed `q` states before closing our outer isolation frame.
-        for _ in 0..q_depth {
-            kept_ops.push(Operation::new("Q", Vec::new()));
-        }
+        let active_box = page.crop_box.unwrap_or(page.media_box);
+        let (mut kept_ops, _modified) = filter_stream_operations(
+            raw_stream,
+            origins_to_remove,
+            &[],
+            &page.suppressed_text_rects,
+            active_box,
+            Affine::IDENTITY,
+        )?;
 
         // Isolate the original content stream inside `q ... Q` so any top-level CTM
         // (such as Y-flipping or scaling transforms emitted by Chrome/Word/Skia/Canva),
-        // clip paths, or color state cannot leak into appended redactions or dirty nodes.
+        // clip paths, or color state cannot leak into appended dirty nodes.
         if !kept_ops.is_empty() {
             kept_ops.insert(0, Operation::new("q", Vec::new()));
             kept_ops.push(Operation::new("Q", Vec::new()));
@@ -223,28 +237,6 @@ impl SurgicalPatcher {
         };
 
         let mut appended = PdfWriterContent::new();
-        let active_box = page.crop_box.unwrap_or(page.media_box);
-        let page_h = active_box.height();
-        for rect in &page.redacted_rects {
-            if !rect.x0.is_finite()
-                || !rect.y0.is_finite()
-                || !rect.x1.is_finite()
-                || !rect.y1.is_finite()
-                || rect.width() <= 0.0
-                || rect.height() <= 0.0
-            {
-                continue;
-            }
-            let x = active_box.x0 + rect.x0 - 1.0;
-            let y = (active_box.y0 + page_h - rect.y1) - 1.0;
-            let w = rect.width() + 2.0;
-            let h = rect.height() + 2.0;
-            appended.save_state();
-            appended.set_fill_rgb(1.0, 1.0, 1.0);
-            appended.rect(x as f32, y as f32, w as f32, h as f32);
-            appended.fill_nonzero();
-            appended.restore_state();
-        }
         for node in &page.nodes {
             serialize_dirty_node(
                 &mut appended,
@@ -280,10 +272,383 @@ fn is_path_painting_operator(op: &str) -> bool {
     matches!(op, "S" | "s" | "f" | "F" | "f*" | "B" | "B*" | "b" | "b*")
 }
 
-fn is_op_suppressed(draw_op_index: usize, origins_to_remove: &[StreamOrigin]) -> bool {
-    origins_to_remove
-        .iter()
-        .any(|origin| origin.xobject_path.is_empty() && origin.op_range.contains(&draw_op_index))
+fn is_text_showing_operator(op: &str) -> bool {
+    matches!(op, "Tj" | "TJ" | "'" | "\"")
+}
+
+fn is_op_suppressed(
+    draw_op_index: usize,
+    origins_to_remove: &[StreamOrigin],
+    xobject_path: &[u32],
+) -> bool {
+    origins_to_remove.iter().any(|origin| {
+        origin.xobject_path.as_slice() == xobject_path && origin.op_range.contains(&draw_op_index)
+    })
+}
+
+#[derive(Clone)]
+struct FilterGState {
+    ctm: Affine,
+    font_size: f64,
+    leading: f64,
+}
+
+fn as_f64_obj(obj: &Object) -> Option<f64> {
+    match obj {
+        Object::Real(v) => Some(f64::from(*v)),
+        Object::Integer(v) => Some(*v as f64),
+        _ => None,
+    }
+}
+
+fn parse_matrix_operands(operands: &[Object]) -> Option<Affine> {
+    if operands.len() < 6 {
+        return None;
+    }
+    Some(Affine::new([
+        as_f64_obj(&operands[0])?,
+        as_f64_obj(&operands[1])?,
+        as_f64_obj(&operands[2])?,
+        as_f64_obj(&operands[3])?,
+        as_f64_obj(&operands[4])?,
+        as_f64_obj(&operands[5])?,
+    ]))
+}
+
+fn point_in_suppressed_text_rects(
+    page_pos: Point,
+    eff_font_size: f64,
+    suppressed_rects: &[Rect],
+) -> bool {
+    if suppressed_rects.is_empty() {
+        return false;
+    }
+    let tol_x = (eff_font_size * 0.45).max(3.0);
+    let tol_y = (eff_font_size * 0.55).max(4.0);
+    suppressed_rects.iter().any(|rect| {
+        rect.width() > 0.0
+            && rect.height() > 0.0
+            && page_pos.x >= rect.x0 - tol_x
+            && page_pos.x <= rect.x1 + tol_x
+            && page_pos.y >= rect.y0 - tol_y
+            && page_pos.y <= rect.y1 + tol_y
+    })
+}
+
+/// Filters `raw_stream`, suppressing operators matched by `origins_to_remove` (for `xobject_path`)
+/// or text-showing operators whose page-space baseline origin lies inside `suppressed_text_rects`.
+///
+/// Preserves `q`/`Q` balance, preserves all non-text background graphics untouched, and converts
+/// suppressed `'` / `"` operators into `T*` so subsequent text lines stay properly aligned.
+fn filter_stream_operations(
+    raw_stream: &[u8],
+    origins_to_remove: &[StreamOrigin],
+    xobject_path: &[u32],
+    suppressed_text_rects: &[Rect],
+    active_box: Rect,
+    initial_ctm: Affine,
+) -> Result<(Vec<Operation>, bool), ExportError> {
+    let mut kept_ops = Vec::new();
+    let mut modified = false;
+    let mut q_depth: usize = 0;
+
+    if !raw_stream.iter().all(u8::is_ascii_whitespace) {
+        let decoded = LopdfContent::decode(raw_stream).map_err(|err| {
+            ExportError::PatchFailed(format!("failed to decode content stream: {err}"))
+        })?;
+
+        let mut gstack: Vec<FilterGState> = Vec::new();
+        let mut gstate = FilterGState {
+            ctm: initial_ctm,
+            font_size: 12.0,
+            leading: 0.0,
+        };
+        let mut in_text = false;
+        let mut tm = Affine::IDENTITY;
+        let mut tlm = Affine::IDENTITY;
+        let mut draw_op_index: usize = 0;
+
+        for op in decoded.operations {
+            match op.operator.as_str() {
+                "q" => {
+                    q_depth = q_depth.saturating_add(1);
+                    gstack.push(gstate.clone());
+                    kept_ops.push(op);
+                }
+                "Q" => {
+                    if q_depth > 0 {
+                        q_depth -= 1;
+                        if let Some(prev) = gstack.pop() {
+                            gstate = prev;
+                        }
+                        kept_ops.push(op);
+                    }
+                }
+                "cm" => {
+                    if let Some(m) = parse_matrix_operands(&op.operands) {
+                        gstate.ctm *= m;
+                    }
+                    kept_ops.push(op);
+                }
+                "BT" => {
+                    in_text = true;
+                    tm = Affine::IDENTITY;
+                    tlm = Affine::IDENTITY;
+                    kept_ops.push(op);
+                }
+                "ET" => {
+                    in_text = false;
+                    kept_ops.push(op);
+                }
+                "Tf" => {
+                    if op.operands.len() >= 2
+                        && let Some(sz) = as_f64_obj(&op.operands[1])
+                    {
+                        gstate.font_size = sz;
+                    }
+                    kept_ops.push(op);
+                }
+                "TL" => {
+                    if let Some(ld) = op.operands.first().and_then(as_f64_obj) {
+                        gstate.leading = ld;
+                    }
+                    kept_ops.push(op);
+                }
+                "Td" => {
+                    if op.operands.len() >= 2
+                        && let (Some(tx), Some(ty)) =
+                            (as_f64_obj(&op.operands[0]), as_f64_obj(&op.operands[1]))
+                    {
+                        tlm *= Affine::translate((tx, ty));
+                        tm = tlm;
+                    }
+                    kept_ops.push(op);
+                }
+                "TD" => {
+                    if op.operands.len() >= 2
+                        && let (Some(tx), Some(ty)) =
+                            (as_f64_obj(&op.operands[0]), as_f64_obj(&op.operands[1]))
+                    {
+                        gstate.leading = -ty;
+                        tlm *= Affine::translate((tx, ty));
+                        tm = tlm;
+                    }
+                    kept_ops.push(op);
+                }
+                "Tm" => {
+                    if let Some(m) = parse_matrix_operands(&op.operands) {
+                        tm = m;
+                        tlm = m;
+                    }
+                    kept_ops.push(op);
+                }
+                "T*" => {
+                    tlm *= Affine::translate((0.0, -gstate.leading));
+                    tm = tlm;
+                    kept_ops.push(op);
+                }
+                operator if is_drawing_operator(operator) => {
+                    let is_newline_text = matches!(operator, "'" | "\"");
+                    if is_newline_text && in_text {
+                        tlm *= Affine::translate((0.0, -gstate.leading));
+                        tm = tlm;
+                    }
+
+                    let mut suppressed =
+                        is_op_suppressed(draw_op_index, origins_to_remove, xobject_path);
+                    if !suppressed
+                        && in_text
+                        && is_text_showing_operator(operator)
+                        && !suppressed_text_rects.is_empty()
+                    {
+                        let full = gstate.ctm * tm;
+                        let pdf_pt = full * Point::ZERO;
+                        let top_pt = full * Point::new(0.0, gstate.font_size.abs().max(1.0));
+                        let eff_fs = (top_pt - pdf_pt).hypot().max(4.0);
+                        let page_pos = Point::new(pdf_pt.x - active_box.x0, active_box.y1 - pdf_pt.y);
+                        if point_in_suppressed_text_rects(page_pos, eff_fs, suppressed_text_rects) {
+                            suppressed = true;
+                        }
+                    }
+
+                    draw_op_index += 1;
+                    if suppressed {
+                        modified = true;
+                        if is_path_painting_operator(operator) {
+                            kept_ops.push(Operation::new("n", Vec::new()));
+                        } else if is_newline_text {
+                            // Preserve line advance for subsequent text in the same BT..ET block.
+                            kept_ops.push(Operation::new("T*", Vec::new()));
+                        }
+                    } else {
+                        kept_ops.push(op);
+                    }
+                }
+                _ => kept_ops.push(op),
+            }
+        }
+    }
+
+    for _ in 0..q_depth {
+        kept_ops.push(Operation::new("Q", Vec::new()));
+    }
+
+    Ok((kept_ops, modified))
+}
+
+/// Surgically patches any Form XObjects referenced by `page_obj_id` (cloning before mutating so
+/// other pages sharing the same XObject are unaffected) to suppress modified/deleted text inside
+/// Form XObjects while preserving their background graphics.
+fn patch_page_form_xobjects(
+    doc: &mut LopdfDocument,
+    page_obj_id: ObjectId,
+    raw_page_stream: &[u8],
+    origins_to_remove: &[StreamOrigin],
+    suppressed_text_rects: &[Rect],
+    active_box: Rect,
+) -> Result<(), ExportError> {
+    let has_xobj_origins = origins_to_remove.iter().any(|o| !o.xobject_path.is_empty());
+    if !has_xobj_origins && suppressed_text_rects.is_empty() {
+        return Ok(());
+    }
+
+    // Discover `Do` invocations and their CTM in the page content stream.
+    let invocations = collect_do_invocations(raw_page_stream, Affine::IDENTITY);
+    if invocations.is_empty() {
+        return Ok(());
+    }
+
+    let page_resources = match doc.get_page_resources(page_obj_id) {
+        Ok((Some(res), _)) => res.clone(),
+        _ => return Ok(()),
+    };
+    let xobj_dict = match page_resources.get(b"XObject") {
+        Ok(Object::Dictionary(d)) => d.clone(),
+        Ok(Object::Reference(id)) => match doc.get_dictionary(*id) {
+            Ok(d) => d.clone(),
+            Err(_) => return Ok(()),
+        },
+        _ => return Ok(()),
+    };
+
+    let mut replacements: Vec<(Vec<u8>, ObjectId)> = Vec::new();
+    let mut visited = HashSet::new();
+
+    for (name, ctm) in invocations {
+        let Ok(xobj_id) = xobj_dict.get(&name).and_then(Object::as_reference) else {
+            continue;
+        };
+        if !visited.insert(xobj_id) {
+            continue;
+        }
+        let Ok(stream) = doc.get_object(xobj_id).and_then(Object::as_stream) else {
+            continue;
+        };
+        let is_form = stream
+            .dict
+            .get(b"Subtype")
+            .and_then(Object::as_name)
+            .is_ok_and(|s| s == b"Form");
+        if !is_form {
+            continue;
+        }
+
+        let form_matrix = stream
+            .dict
+            .get(b"Matrix")
+            .ok()
+            .and_then(|o| o.as_array().ok())
+            .and_then(|arr| parse_matrix_operands(arr))
+            .unwrap_or(Affine::IDENTITY);
+        let form_bytes = match stream.decompressed_content() {
+            Ok(b) => b,
+            Err(_) => continue,
+        };
+        let xobj_path = vec![xobj_id.0];
+        let (kept_ops, modified) = filter_stream_operations(
+            &form_bytes,
+            origins_to_remove,
+            &xobj_path,
+            suppressed_text_rects,
+            active_box,
+            ctm * form_matrix,
+        )?;
+        if !modified {
+            continue;
+        }
+
+        let encoded = LopdfContent {
+            operations: kept_ops,
+        }
+        .encode()
+        .map_err(|err| {
+            ExportError::PatchFailed(format!("failed to encode patched Form XObject: {err}"))
+        })?;
+
+        let mut new_dict = stream.dict.clone();
+        new_dict.remove(b"Filter");
+        new_dict.remove(b"DecodeParms");
+        new_dict.remove(b"Length");
+        let new_id = doc.add_object(Stream::new(new_dict, encoded));
+        replacements.push((name, new_id));
+    }
+
+    for (name, new_id) in replacements {
+        doc.add_xobject(page_obj_id, name, new_id).map_err(|err| {
+            ExportError::PatchFailed(format!("failed to update patched Form XObject: {err}"))
+        })?;
+    }
+
+    Ok(())
+}
+
+fn collect_do_invocations(raw_stream: &[u8], initial_ctm: Affine) -> Vec<(Vec<u8>, Affine)> {
+    let Ok(decoded) = LopdfContent::decode(raw_stream) else {
+        return Vec::new();
+    };
+    let mut stack = Vec::new();
+    let mut ctm = initial_ctm;
+    let mut out = Vec::new();
+    for op in &decoded.operations {
+        match op.operator.as_str() {
+            "q" => stack.push(ctm),
+            "Q" => {
+                if let Some(prev) = stack.pop() {
+                    ctm = prev;
+                }
+            }
+            "cm" => {
+                if let Some(m) = parse_matrix_operands(&op.operands) {
+                    ctm *= m;
+                }
+            }
+            "Do" => {
+                if let Some(name) = op.operands.first().and_then(|o| o.as_name().ok()) {
+                    out.push((name.to_vec(), ctm));
+                }
+            }
+            _ => {}
+        }
+    }
+    out
+}
+
+fn collect_dirty_node_origins(nodes: &[SceneNode], parent_dirty: bool, out: &mut Vec<StreamOrigin>) {
+    for node in nodes {
+        let is_dirty = parent_dirty || node.is_dirty();
+        match node {
+            SceneNode::Group(group) => {
+                if is_dirty && let Some(orig) = &group.origin {
+                    out.push(orig.clone());
+                }
+                collect_dirty_node_origins(&group.children, is_dirty, out);
+            }
+            other if is_dirty => {
+                out.extend(other.collect_origins());
+            }
+            _ => {}
+        }
+    }
 }
 
 fn to_pdf_point(pt: Point, media_box: Rect) -> (f32, f32) {
@@ -710,19 +1075,22 @@ fn serialize_text_block(
                 content.set_fill_rgb(r, g, b);
 
                 let span_start_x = x_cursor;
-                let variant = HelvVariant::from_style(span.style.bold, span.style.italic);
-                let helv_name =
-                    if variant == HelvVariant::Regular && default_font_name != DEFAULT_FONT_NAME {
-                        default_font_name
-                    } else {
-                        variant.resource_name()
-                    };
+                let variant = StandardFontVariant::from_style(&span.style);
+                let font_res_name = if variant.family == StandardFontFamily::Helvetica
+                    && !variant.bold
+                    && !variant.italic
+                    && default_font_name != DEFAULT_FONT_NAME
+                {
+                    default_font_name
+                } else {
+                    variant.resource_name()
+                };
 
                 emit_styled_span_text(
                     content,
                     &span.text,
                     &span.style,
-                    helv_name,
+                    font_res_name,
                     span_font_size,
                     word_spacing,
                     &mut x_cursor,
@@ -739,6 +1107,17 @@ fn serialize_text_block(
                     content.set_line_width((span_font_size * 0.06).max(0.5));
                     content.move_to(ux0, uy);
                     content.line_to(ux1, uy);
+                    content.stroke();
+                }
+
+                if span.style.strikethrough && x_cursor > span_start_x {
+                    let strike_y = baseline_y - f64::from(span_font_size) * 0.30;
+                    let (sx0, sy) = to_pdf_point(Point::new(span_start_x, strike_y), media_box);
+                    let (sx1, _) = to_pdf_point(Point::new(x_cursor, strike_y), media_box);
+                    content.set_stroke_rgb(r, g, b);
+                    content.set_line_width((span_font_size * 0.06).max(0.5));
+                    content.move_to(sx0, sy);
+                    content.line_to(sx1, sy);
                     content.stroke();
                 }
             }
@@ -1024,13 +1403,19 @@ fn tokenize_words(text: &str) -> Vec<&str> {
     tokens
 }
 
-/// Approximate Helvetica advance width in points for `text` rendered with `style`.
+/// Approximate advance width in points for `text` rendered with `style`.
 fn measure_text_width(text: &str, style: &TextStyle) -> f32 {
     let size = style.font_size.max(1.0);
+    let family = StandardFontFamily::from_family_name(&style.font_family);
     let bold_scale = if style.bold { 1.05 } else { 1.0 };
     let mut width = 0.0_f32;
     for ch in text.chars() {
-        width += char_advance_em(ch) * bold_scale * size + style.letter_spacing;
+        let adv = match family {
+            StandardFontFamily::Courier => 0.600,
+            StandardFontFamily::Times => char_advance_em(ch) * 0.94,
+            StandardFontFamily::Helvetica => char_advance_em(ch),
+        };
+        width += adv * bold_scale * size + style.letter_spacing;
     }
     width.max(0.0)
 }
@@ -1296,6 +1681,7 @@ impl PdfExporter {
                     && p.source_page_index == Some(i)
                     && p.source_bytes_override.is_none()
                     && p.removed_origins.is_empty()
+                    && p.suppressed_text_rects.is_empty()
                     && p.redacted_rects.is_empty()
             });
 
@@ -1432,12 +1818,13 @@ impl PdfExporter {
 
         // Surgically patch dirty pages.
         let patcher = SurgicalPatcher::new();
-        let mut shared_helv_fonts: HashMap<HelvVariant, ObjectId> = HashMap::new();
+        let mut shared_std_fonts: HashMap<StandardFontVariant, ObjectId> = HashMap::new();
         let mut shared_ext_gstates: HashMap<(u8, u8), ObjectId> = HashMap::new();
 
         for (page, &page_obj_id) in doc.pages.iter().zip(page_obj_ids.iter()) {
             let needs_patch = page.state == PageState::Dirty
                 || !page.removed_origins.is_empty()
+                || !page.suppressed_text_rects.is_empty()
                 || !page.redacted_rects.is_empty()
                 || page.nodes.iter().any(SceneNode::is_dirty);
 
@@ -1449,14 +1836,14 @@ impl PdfExporter {
             }
 
             let mut dirty_image_ids = Vec::new();
-            let mut helv_variants = HashSet::new();
+            let mut std_font_variants = HashSet::new();
             let mut non_winansi_requests: Vec<NonWinAnsiRequest> = Vec::new();
             let mut seen_non_winansi = HashSet::new();
             collect_dirty_requirements(
                 &page.nodes,
                 false,
                 &mut dirty_image_ids,
-                &mut helv_variants,
+                &mut std_font_variants,
                 &mut non_winansi_requests,
                 &mut seen_non_winansi,
             );
@@ -1484,8 +1871,8 @@ impl PdfExporter {
                 image_names.insert(img_id, name);
             }
 
-            for variant in helv_variants {
-                let font_id = *shared_helv_fonts.entry(variant).or_insert_with(|| {
+            for variant in std_font_variants {
+                let font_id = *shared_std_fonts.entry(variant).or_insert_with(|| {
                     let font_dict = dictionary! {
                         "Type" => "Font",
                         "Subtype" => "Type1",
@@ -1524,12 +1911,25 @@ impl PdfExporter {
                 add_ext_gstate_to_page(&mut target_doc, page_obj_id, &gs_name, gs_id)?;
             }
 
+            let mut all_origins_to_remove = page.removed_origins.clone();
+            collect_dirty_node_origins(&page.nodes, false, &mut all_origins_to_remove);
+
             let raw_stream = target_doc.get_page_content(page_obj_id);
+            let active_box = page.crop_box.unwrap_or(page.media_box);
+            patch_page_form_xobjects(
+                &mut target_doc,
+                page_obj_id,
+                &raw_stream,
+                &all_origins_to_remove,
+                &page.suppressed_text_rects,
+                active_box,
+            )?;
+
             let patched_bytes = patcher.patch_content_stream_with_cids(
                 &raw_stream,
                 page,
                 &doc.resources,
-                &page.removed_origins,
+                &all_origins_to_remove,
                 &image_names,
                 DEFAULT_FONT_NAME,
                 &cid_fonts,
@@ -1821,13 +2221,13 @@ struct NonWinAnsiRequest {
 
 fn collect_text_block_requirements(
     tb: &TextBlockNode,
-    helv_variants: &mut HashSet<HelvVariant>,
+    std_variants: &mut HashSet<StandardFontVariant>,
     non_winansi: &mut Vec<NonWinAnsiRequest>,
     seen_non_winansi: &mut HashSet<char>,
 ) {
     for paragraph in &tb.paragraphs {
         for run in &paragraph.runs {
-            helv_variants.insert(HelvVariant::from_style(run.style.bold, run.style.italic));
+            std_variants.insert(StandardFontVariant::from_style(&run.style));
             for ch in run.text.chars() {
                 if !is_winansi_char(ch) && seen_non_winansi.insert(ch) {
                     non_winansi.push(NonWinAnsiRequest {
@@ -1846,7 +2246,7 @@ fn collect_dirty_requirements(
     nodes: &[SceneNode],
     parent_dirty: bool,
     image_ids: &mut Vec<ImageResourceId>,
-    helv_variants: &mut HashSet<HelvVariant>,
+    std_variants: &mut HashSet<StandardFontVariant>,
     non_winansi: &mut Vec<NonWinAnsiRequest>,
     seen_non_winansi: &mut HashSet<char>,
 ) {
@@ -1855,14 +2255,14 @@ fn collect_dirty_requirements(
         match node {
             SceneNode::Image(img) if is_dirty => image_ids.push(img.image_ref),
             SceneNode::TextBlock(tb) if is_dirty => {
-                collect_text_block_requirements(tb, helv_variants, non_winansi, seen_non_winansi);
+                collect_text_block_requirements(tb, std_variants, non_winansi, seen_non_winansi);
             }
             SceneNode::Table(table) if is_dirty => {
                 for row in &table.cells {
                     for cell in row {
                         collect_text_block_requirements(
                             &cell.content,
-                            helv_variants,
+                            std_variants,
                             non_winansi,
                             seen_non_winansi,
                         );
@@ -1874,7 +2274,7 @@ fn collect_dirty_requirements(
                     &group.children,
                     is_dirty,
                     image_ids,
-                    helv_variants,
+                    std_variants,
                     non_winansi,
                     seen_non_winansi,
                 );
@@ -2331,6 +2731,7 @@ mod tests {
                 op_range: 0..1,
                 xobject_path: Vec::new(),
             }),
+            extra_origins: Vec::new(),
             dirty: false,
             bounds: Rect::new(72.0, 100.0, 200.0, 120.0),
             transform: Affine::IDENTITY,
@@ -2373,6 +2774,7 @@ mod tests {
         let text_node = SceneNode::TextBlock(TextBlockNode {
             id: doc.next_node_id(),
             origin: None,
+            extra_origins: Vec::new(),
             dirty: true,
             bounds: Rect::new(80.0, 200.0, 300.0, 240.0),
             transform: Affine::IDENTITY,
@@ -2428,6 +2830,7 @@ mod tests {
         let styled_node = SceneNode::TextBlock(TextBlockNode {
             id: NodeId(1),
             origin: None,
+            extra_origins: Vec::new(),
             dirty: true,
             bounds: Rect::new(72.0, 100.0, 260.0, 260.0),
             transform: Affine::IDENTITY,
@@ -2524,6 +2927,7 @@ mod tests {
         let text_node = SceneNode::TextBlock(TextBlockNode {
             id: NodeId(1),
             origin: None,
+            extra_origins: Vec::new(),
             dirty: true,
             bounds: Rect::new(50.0, 60.0, 250.0, 100.0),
             transform: Affine::IDENTITY,
@@ -2558,6 +2962,7 @@ mod tests {
         let cell_tb = TextBlockNode {
             id: NodeId(100),
             origin: None,
+            extra_origins: Vec::new(),
             dirty: true,
             bounds: Rect::ZERO,
             transform: Affine::IDENTITY,
@@ -2661,6 +3066,7 @@ mod tests {
             content: TextBlockNode {
                 id: NodeId(200),
                 origin: None,
+                extra_origins: Vec::new(),
                 dirty: true,
                 bounds: Rect::ZERO,
                 transform: Affine::IDENTITY,
@@ -2784,7 +3190,7 @@ mod tests {
     }
 
     #[test]
-    fn redacted_rects_emit_white_cover_and_clear_on_undo() {
+    fn text_edit_surgically_removes_old_text_without_white_cover_and_restores_on_undo() {
         let orig_bytes = build_sample_pdf_bytes(1, false);
         let mut doc = model_from_sample_pdf(orig_bytes, 1);
 
@@ -2795,6 +3201,7 @@ mod tests {
                 op_range: 0..1,
                 xobject_path: Vec::new(),
             }),
+            extra_origins: Vec::new(),
             dirty: false,
             bounds: Rect::new(72.0, 100.0, 200.0, 120.0),
             transform: Affine::IDENTITY,
@@ -2825,17 +3232,24 @@ mod tests {
         )))
         .expect("edit text should succeed");
 
-        assert_eq!(
+        assert!(
             doc.page(PageId(1))
                 .expect("page 1 exists")
                 .redacted_rects
+                .is_empty(),
+            "normal text edit must not emit opaque white redaction rects"
+        );
+        assert_eq!(
+            doc.page(PageId(1))
+                .expect("page 1 exists")
+                .suppressed_text_rects
                 .len(),
             1
         );
 
         let exported = PdfExporter::new()
             .export_to_bytes(&doc, &SaveOptions::default())
-            .expect("export with redacted rect should succeed");
+            .expect("export after text edit should succeed");
 
         let reloaded = LopdfDocument::load_mem(&exported).expect("reloaded PDF must be valid");
         let page_id = reloaded.page_iter().next().expect("page 0");
@@ -2843,27 +3257,12 @@ mod tests {
         let content_str = String::from_utf8_lossy(&content_bytes);
 
         assert!(
-            content_str.contains("1 1 1 rg"),
-            "white fill operator '1 1 1 rg' should be present, got:\n{content_str}"
+            !content_str.contains("1 1 1 rg"),
+            "no white fill cover rectangle should be emitted, got:\n{content_str}"
         );
-
-        let decoded = LopdfContent::decode(&content_bytes).expect("patched stream must decode");
-        let ops = &decoded.operations;
-        let has_white_cover = ops.windows(3).any(|w| {
-            let is_white_rg = w[0].operator == "rg"
-                && w[0].operands.len() == 3
-                && w[0].operands.iter().all(|o| match o {
-                    Object::Integer(v) => *v == 1,
-                    Object::Real(v) => (*v - 1.0).abs() < 1e-4,
-                    _ => false,
-                });
-            let is_re = w[1].operator == "re" && w[1].operands.len() == 4;
-            let is_f = w[2].operator == "f";
-            is_white_rg && is_re && is_f
-        });
         assert!(
-            has_white_cover,
-            "expected '1 1 1 rg' + 're' + 'f' white cover sequence, got:\n{content_str}"
+            !content_str.contains("(Page 1)"),
+            "original text operator should be surgically suppressed, got:\n{content_str}"
         );
         assert!(
             content_str.contains("Updated Text"),
@@ -2874,7 +3273,7 @@ mod tests {
         assert!(
             doc.page(PageId(1))
                 .expect("page 1 exists")
-                .redacted_rects
+                .suppressed_text_rects
                 .is_empty()
         );
     }

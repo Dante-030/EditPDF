@@ -154,6 +154,7 @@ fn cluster_fragments_into_lines(mut fragments: Vec<NormalizedFragment>) -> Vec<N
                     && !starts_with_whitespace(&next.node);
 
                 merge_inline_runs(&mut current.node, next.node.paragraphs, insert_space);
+                absorb_origins(&mut current.node, next.node.origin, next.node.extra_origins);
                 current.node.bounds = current.node.bounds.union(next.node.bounds);
                 current.node.transform = Affine::IDENTITY;
                 current.center_y = 0.5 * (current.node.bounds.y0 + current.node.bounds.y1);
@@ -213,6 +214,7 @@ fn cluster_lines_into_paragraphs(mut lines: Vec<NormalizedFragment>) -> Vec<Text
                 merge_inline_runs(&mut block.node, line.node.paragraphs, insert_space);
             }
 
+            absorb_origins(&mut block.node, line.node.origin, line.node.extra_origins);
             block.node.bounds = block.node.bounds.union(line.node.bounds);
             block.node.transform = Affine::IDENTITY;
             block.node.reflow_mode = ReflowMode::AutoWrap;
@@ -304,6 +306,23 @@ fn merge_inline_runs(
     }
 }
 
+fn absorb_origins(
+    target: &mut TextBlockNode,
+    incoming_origin: Option<editpdf_model::StreamOrigin>,
+    incoming_extra: Vec<editpdf_model::StreamOrigin>,
+) {
+    for origin in incoming_origin.into_iter().chain(incoming_extra) {
+        if target.origin.as_ref() == Some(&origin) || target.extra_origins.contains(&origin) {
+            continue;
+        }
+        if target.origin.is_none() {
+            target.origin = Some(origin);
+        } else {
+            target.extra_origins.push(origin);
+        }
+    }
+}
+
 fn append_run(paragraph: &mut Paragraph, run: TextRun, insert_space: bool) {
     if let Some(last) = paragraph.runs.last_mut() {
         if insert_space {
@@ -333,6 +352,7 @@ mod tests {
         SceneNode::TextBlock(TextBlockNode {
             id: NodeId(id),
             origin: None,
+            extra_origins: Vec::new(),
             dirty: false,
             bounds,
             transform: Affine::IDENTITY,

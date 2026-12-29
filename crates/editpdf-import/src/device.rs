@@ -116,12 +116,17 @@ impl<'a> Device<'a> for SceneGraphBuilderDevice {
             return;
         }
 
+        let opacity = self.current_opacity();
+        if opacity <= 0.005 {
+            return;
+        }
+
         let subpaths = bez_path_to_subpaths(path);
         if subpaths.is_empty() {
             return;
         }
 
-        let paint = convert_paint(&props.paint);
+        let paint = apply_opacity_to_paint(convert_paint(&props.paint), opacity);
         let (fill, stroke) = match draw_mode {
             DrawMode::Fill(_) => (Some(paint), None),
             DrawMode::Stroke(stroke_props) => (None, Some(convert_stroke(paint, stroke_props))),
@@ -130,6 +135,15 @@ impl<'a> Device<'a> for SceneGraphBuilderDevice {
             }
             DrawMode::Invisible => return,
         };
+
+        let fill_visible = matches!(fill, Some(Paint::Solid(c)) if c.a > 0);
+        let stroke_visible = matches!(
+            &stroke,
+            Some(s) if s.width > 0.0 && matches!(s.paint, Paint::Solid(c) if c.a > 0)
+        );
+        if !fill_visible && !stroke_visible {
+            return;
+        }
 
         let id = self.alloc_node_id();
         let origin = self.next_origin();
@@ -166,6 +180,15 @@ impl<'a> Device<'a> for SceneGraphBuilderDevice {
         props: DrawProps<'a>,
         draw_mode: &DrawMode,
     ) {
+        if matches!(draw_mode, DrawMode::Invisible) {
+            return;
+        }
+
+        let opacity = self.current_opacity();
+        if opacity <= 0.005 {
+            return;
+        }
+
         let glyphs = glyph_run.glyphs();
         if glyphs.is_empty() {
             return;
@@ -204,7 +227,7 @@ impl<'a> Device<'a> for SceneGraphBuilderDevice {
             });
         }
 
-        if text.is_empty() {
+        if text.trim().is_empty() {
             return;
         }
 
@@ -214,13 +237,10 @@ impl<'a> Device<'a> for SceneGraphBuilderDevice {
             12.0
         };
 
-        let color = if matches!(draw_mode, DrawMode::Invisible) {
-            Color::TRANSPARENT
-        } else {
-            match convert_paint(&props.paint) {
-                Paint::Solid(c) => c,
-            }
-        };
+        let Paint::Solid(color) = apply_opacity_to_paint(convert_paint(&props.paint), opacity);
+        if color.a == 0 {
+            return;
+        }
 
         let style = TextStyle {
             font_size,
@@ -239,6 +259,7 @@ impl<'a> Device<'a> for SceneGraphBuilderDevice {
         self.nodes.push(SceneNode::TextBlock(TextBlockNode {
             id,
             origin: Some(origin),
+            extra_origins: Vec::new(),
             dirty: false,
             bounds: bounds.unwrap_or(Rect::ZERO),
             transform: Affine::IDENTITY,
@@ -248,6 +269,10 @@ impl<'a> Device<'a> for SceneGraphBuilderDevice {
     }
 
     fn draw_image(&mut self, image: Image<'a, '_>, props: ImageDrawProps<'a>) {
+        let opacity = self.current_opacity();
+        if opacity <= 0.005 {
+            return;
+        }
         let cache_key = image.cache_key();
         let image_ref = if let Some(&existing_id) = self.image_cache.get(&cache_key) {
             existing_id
@@ -300,6 +325,18 @@ impl<'a> Device<'a> for SceneGraphBuilderDevice {
 
     fn draw_rect(&mut self, rect: &Rect, props: DrawProps<'a>, draw_mode: &DrawMode) {
         self.draw_path(&rect.to_path(0.1), props, draw_mode);
+    }
+}
+
+fn apply_opacity_to_paint(paint: Paint, opacity: f32) -> Paint {
+    let alpha_scale = opacity.clamp(0.0, 1.0);
+    match paint {
+        Paint::Solid(c) => Paint::Solid(Color::rgba(
+            c.r,
+            c.g,
+            c.b,
+            (f32::from(c.a) * alpha_scale).round().clamp(0.0, 255.0) as u8,
+        )),
     }
 }
 

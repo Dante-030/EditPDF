@@ -19,7 +19,7 @@ use editpdf_model::{
     ReorderPageCommand, ReplaceImageCommand, ReplaceTextBatchCommand, ResizeNodeCommand,
     ResizeTableColumnCommand, ResizeTableRowCommand, RotatePageCommand, SceneNode, StrokeStyle,
     StyleTableCellCommand, StyleTextCommand, StyleVectorCommand, TableCell, TableNode, TextAlign,
-    TextBlockNode, TextRun, TextStyle, VectorPathNode,
+    TextBlockNode, TextRun, TextStyle, VectorPathNode, hit_test_page, is_text_block_visible,
 };
 use editpdf_render::{AsyncRenderWorker, RenderRequest, RenderedTile, TileKey, render_live_layer};
 use editpdf_text::{SearchMatch, build_replace_all, find_in_document, replace_match_in_paragraphs};
@@ -33,13 +33,61 @@ const ZOOM_STEP_PERCENT: f32 = 25.0;
 const MAX_CACHED_PAGE_TEXTURES: usize = 24;
 const A4_WIDTH_PT: f64 = 595.0;
 const A4_HEIGHT_PT: f64 = 842.0;
-const FONT_FAMILIES: [&str; 5] = [
+const FONT_FAMILIES: [&str; 16] = [
     "Helvetica",
-    "Times New Roman",
-    "Courier New",
     "Arial",
+    "Times New Roman",
+    "Georgia",
+    "Courier New",
+    "Calibri",
+    "Cambria",
+    "Verdana",
+    "Tahoma",
+    "Trebuchet MS",
+    "Segoe UI",
+    "Consolas",
+    "Garamond",
     "sans-serif",
+    "serif",
+    "monospace",
 ];
+const FONT_SIZE_PRESETS: [f32; 14] = [
+    8.0, 9.0, 10.0, 11.0, 12.0, 14.0, 16.0, 18.0, 20.0, 24.0, 28.0, 36.0, 48.0, 72.0,
+];
+const LINE_HEIGHT_PRESETS: [f32; 5] = [1.0, 1.15, 1.2, 1.5, 2.0];
+
+/// Rasterization quality mode controlling supersampling / HiDPI clarity.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum RenderQuality {
+    /// 1× logical scale (72 DPI at 100% zoom, fastest).
+    Standard,
+    /// HiDPI-aware crisp rendering (at least 1.5× logical scale).
+    #[default]
+    HighDpi,
+    /// Ultra-sharp 2× supersampling (best for dense tables and small diacritics).
+    Ultra,
+}
+
+impl RenderQuality {
+    const ALL: [Self; 3] = [Self::Standard, Self::HighDpi, Self::Ultra];
+
+    const fn label(self) -> &'static str {
+        match self {
+            Self::Standard => "Standard (1×)",
+            Self::HighDpi => "Alta (HiDPI)",
+            Self::Ultra => "Ultra (2×)",
+        }
+    }
+
+    fn supersample(self, pixels_per_point: f32) -> f32 {
+        let ppp = pixels_per_point.clamp(1.0, 3.0);
+        match self {
+            Self::Standard => 1.0,
+            Self::HighDpi => ppp.max(1.5),
+            Self::Ultra => (ppp * 1.5).clamp(2.0, 3.0),
+        }
+    }
+}
 
 /// Primary ribbon tabs displayed in the top menu bar.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
@@ -158,6 +206,13 @@ struct TextEditSession {
     table_cell: Option<(usize, usize)>,
     buffer: String,
     original_text: String,
+    /// Live Word-like style applied to the edited text (defaults to the original text's style).
+    style: TextStyle,
+    original_style: TextStyle,
+    alignment: TextAlign,
+    original_alignment: TextAlign,
+    line_height: f32,
+    original_line_height: f32,
     request_focus: bool,
 }
 
@@ -284,6 +339,11 @@ pub struct EditPdfApp {
     live_overlay_version: u64,
     rendered_live_overlay_key: Option<LiveOverlayKey>,
 
+    render_quality: RenderQuality,
+    last_pixels_per_point: f32,
+    highlight_text_blocks: bool,
+    last_canvas_size: egui::Vec2,
+
     autosave: AutoSaveManager,
     pending_recovery: Option<RecoveryInfo>,
     dirty_since_autosave: bool,
@@ -334,6 +394,10 @@ impl Default for EditPdfApp {
             live_overlay_texture: None,
             live_overlay_version: 0,
             rendered_live_overlay_key: None,
+            render_quality: RenderQuality::HighDpi,
+            last_pixels_per_point: 1.5,
+            highlight_text_blocks: false,
+            last_canvas_size: egui::vec2(900.0, 700.0),
             autosave,
             pending_recovery,
             dirty_since_autosave: false,
@@ -906,13 +970,15 @@ impl EditPdfApp {
         let node = SceneNode::TextBlock(TextBlockNode {
             id: node_id,
             origin: None,
+            extra_origins: Vec::new(),
             dirty: true,
-            bounds: Rect::new(72.0, 72.0, 232.0, 108.0),
+            bounds: Rect::new(72.0, 72.0, 272.0, 112.0),
             transform: Affine::IDENTITY,
             paragraphs: vec![Paragraph {
                 runs: vec![TextRun {
                     text: String::from("Nuovo testo"),
                     style: TextStyle {
+                        font_family: String::from("Helvetica"),
                         font_size: 14.0,
                         color: Color::BLACK,
                         ..TextStyle::default()
@@ -926,9 +992,11 @@ impl EditPdfApp {
         if self.execute_command(
             Box::new(AddNodeCommand::new(page_id, node)),
             false,
-            Some("Casella di testo inserita"),
+            Some("Casella di testo inserita — usa la barra Home per formattare"),
         ) {
             self.selected_node = Some(node_id);
+            self.active_tab = RibbonTab::Home;
+            self.begin_text_edit(page_id, node_id);
         }
     }
 
@@ -1017,6 +1085,7 @@ impl EditPdfApp {
                     content: TextBlockNode {
                         id: NodeId(0),
                         origin: None,
+                        extra_origins: Vec::new(),
                         dirty: true,
                         bounds: Rect::new(0.0, 0.0, cw, rh),
                         transform: Affine::IDENTITY,
@@ -1296,13 +1365,22 @@ impl EditPdfApp {
     }
 
     fn begin_text_edit(&mut self, page_id: PageId, node_id: NodeId) {
-        let Some(text) = self
+        let Some((text, style, alignment, line_height)) = self
             .document
             .as_ref()
             .and_then(|d| d.page(page_id))
             .and_then(|p| p.node(node_id))
             .and_then(|n| match n {
-                SceneNode::TextBlock(tb) => Some(text_block_plain_text(tb)),
+                SceneNode::TextBlock(tb) => {
+                    let first_para = tb.paragraphs.first();
+                    let style = first_para
+                        .and_then(|p| p.runs.first())
+                        .map(|r| r.style.clone())
+                        .unwrap_or_default();
+                    let alignment = first_para.map_or(TextAlign::Left, |p| p.alignment);
+                    let line_height = first_para.map_or(1.2_f32, |p| p.line_height.max(0.8));
+                    Some((text_block_plain_text(tb), style, alignment, line_height))
+                }
                 _ => None,
             })
         else {
@@ -1310,6 +1388,7 @@ impl EditPdfApp {
         };
 
         self.set_selected_node(Some(node_id));
+        self.active_tab = RibbonTab::Home;
         self.drag_state = None;
         self.editing_text = Some(TextEditSession {
             page_id,
@@ -1317,13 +1396,19 @@ impl EditPdfApp {
             table_cell: None,
             buffer: text.clone(),
             original_text: text,
+            original_style: style.clone(),
+            style,
+            original_alignment: alignment,
+            alignment,
+            original_line_height: line_height,
+            line_height,
             request_focus: true,
         });
         self.invalidate_live_overlay();
     }
 
     fn begin_table_cell_edit(&mut self, page_id: PageId, node_id: NodeId, row: usize, col: usize) {
-        let Some(text) = self
+        let Some((text, style, alignment, line_height)) = self
             .document
             .as_ref()
             .and_then(|d| d.page(page_id))
@@ -1333,7 +1418,21 @@ impl EditPdfApp {
                     .cells
                     .get(row)
                     .and_then(|r| r.get(col))
-                    .map(|cell| text_block_plain_text(&cell.content)),
+                    .map(|cell| {
+                        let first_para = cell.content.paragraphs.first();
+                        let style = first_para
+                            .and_then(|p| p.runs.first())
+                            .map(|r| r.style.clone())
+                            .unwrap_or_default();
+                        let alignment = first_para.map_or(TextAlign::Left, |p| p.alignment);
+                        let line_height = first_para.map_or(1.2_f32, |p| p.line_height.max(0.8));
+                        (
+                            text_block_plain_text(&cell.content),
+                            style,
+                            alignment,
+                            line_height,
+                        )
+                    }),
                 _ => None,
             })
         else {
@@ -1342,6 +1441,7 @@ impl EditPdfApp {
 
         self.set_selected_node(Some(node_id));
         self.selected_table_cell = Some((row, col));
+        self.active_tab = RibbonTab::Home;
         self.drag_state = None;
         self.table_divider_drag = None;
         self.editing_text = Some(TextEditSession {
@@ -1350,6 +1450,12 @@ impl EditPdfApp {
             table_cell: Some((row, col)),
             buffer: text.clone(),
             original_text: text,
+            original_style: style.clone(),
+            style,
+            original_alignment: alignment,
+            alignment,
+            original_line_height: line_height,
+            line_height,
             request_focus: true,
         });
         self.invalidate_live_overlay();
@@ -1359,7 +1465,10 @@ impl EditPdfApp {
         let Some(session) = self.editing_text.take() else {
             return;
         };
-        if session.buffer == session.original_text {
+        let style_changed = session.style != session.original_style
+            || session.alignment != session.original_alignment
+            || (session.line_height - session.original_line_height).abs() > 1e-4;
+        if session.buffer == session.original_text && !style_changed {
             return;
         }
 
@@ -1381,7 +1490,13 @@ impl EditPdfApp {
                 return;
             };
 
-            let new_paragraphs = rebuild_paragraphs_from_buffer(&existing, &session.buffer);
+            let new_paragraphs = rebuild_paragraphs_with_style(
+                &existing,
+                &session.buffer,
+                &session.style,
+                session.alignment,
+                session.line_height,
+            );
             self.execute_command(
                 Box::new(EditTableCellCommand::new(
                     session.page_id,
@@ -1409,7 +1524,13 @@ impl EditPdfApp {
             return;
         };
 
-        let new_paragraphs = rebuild_paragraphs_from_buffer(&existing, &session.buffer);
+        let new_paragraphs = rebuild_paragraphs_with_style(
+            &existing,
+            &session.buffer,
+            &session.style,
+            session.alignment,
+            session.line_height,
+        );
         if self.execute_command(
             Box::new(EditTextCommand::new(
                 session.page_id,
@@ -1546,16 +1667,20 @@ impl EditPdfApp {
         self.status_message = String::from("Modifica testo annullata");
     }
 
-    fn active_text_style_and_target(&self) -> Option<(PageId, NodeId, TextStyle, TextAlign)> {
-        let (page_id, node_id) = if let Some(session) = self.editing_text.as_ref() {
-            (session.page_id, session.node_id)
-        } else {
-            let page_index = self.active_page_index()?;
-            let page_id = self.document.as_ref()?.pages.get(page_index)?.id;
-            let node_id = self.selected_node?;
-            (page_id, node_id)
-        };
+    fn active_text_style_and_target(&self) -> Option<(PageId, NodeId, TextStyle, TextAlign, f32)> {
+        if let Some(session) = self.editing_text.as_ref() {
+            return Some((
+                session.page_id,
+                session.node_id,
+                session.style.clone(),
+                session.alignment,
+                session.line_height,
+            ));
+        }
 
+        let page_index = self.active_page_index()?;
+        let page_id = self.document.as_ref()?.pages.get(page_index)?.id;
+        let node_id = self.selected_node?;
         let node = self.document.as_ref()?.page(page_id)?.node(node_id)?;
         let SceneNode::TextBlock(tb) = node else {
             return None;
@@ -1566,7 +1691,8 @@ impl EditPdfApp {
             .map(|r| r.style.clone())
             .unwrap_or_default();
         let align = first_para.map_or(TextAlign::Left, |p| p.alignment);
-        Some((page_id, node_id, style, align))
+        let line_height = first_para.map_or(1.2_f32, |p| p.line_height.max(0.8));
+        Some((page_id, node_id, style, align, line_height))
     }
 
     fn ensure_all_scene_graphs_extracted(&mut self) {
@@ -1710,6 +1836,49 @@ impl EditPdfApp {
             return;
         }
 
+        // Word-like formatting shortcuts (Ctrl+B / Ctrl+I / Ctrl+U) work both during
+        // in-place text editing and when a text block is selected.
+        let (bold_pressed, italic_pressed, underline_pressed) = ctx.input(|i| {
+            let cmd = i.modifiers.ctrl || i.modifiers.command;
+            (
+                cmd && !i.modifiers.shift && i.key_pressed(egui::Key::B),
+                cmd && !i.modifiers.shift && i.key_pressed(egui::Key::I),
+                cmd && !i.modifiers.shift && i.key_pressed(egui::Key::U),
+            )
+        });
+        if bold_pressed || italic_pressed || underline_pressed {
+            if let Some(session) = self.editing_text.as_mut() {
+                if bold_pressed {
+                    session.style.bold = !session.style.bold;
+                }
+                if italic_pressed {
+                    session.style.italic = !session.style.italic;
+                }
+                if underline_pressed {
+                    session.style.underline = !session.style.underline;
+                }
+                return;
+            } else if let Some((page_id, node_id, mut style, _align, _lh)) =
+                self.active_text_style_and_target()
+            {
+                if bold_pressed {
+                    style.bold = !style.bold;
+                }
+                if italic_pressed {
+                    style.italic = !style.italic;
+                }
+                if underline_pressed {
+                    style.underline = !style.underline;
+                }
+                self.execute_command(
+                    Box::new(StyleTextCommand::new(page_id, node_id, style, None)),
+                    false,
+                    Some("Stile testo aggiornato"),
+                );
+                return;
+            }
+        }
+
         if ctx.egui_wants_keyboard_input() || self.editing_text.is_some() {
             return;
         }
@@ -1828,11 +1997,12 @@ impl EditPdfApp {
             return;
         }
 
+        let supersample = self.render_quality.supersample(self.last_pixels_per_point);
         worker.request_render(RenderRequest {
             page_id: page.id,
             page_index,
             zoom_bucket,
-            scale: bucket_scale(zoom_bucket),
+            scale: bucket_scale(zoom_bucket) * supersample,
             is_thumbnail: false,
         });
     }
@@ -2242,8 +2412,12 @@ impl EditPdfApp {
         let mut do_insert_image = false;
         let mut zoom_delta: Option<f32> = None;
         let mut zoom_exact: Option<f32> = None;
+        type PendingTextStyleUpdate = (PageId, NodeId, TextStyle, Option<TextAlign>, Option<f32>);
         let mut do_toggle_inspector = false;
-        let mut pending_style: Option<(PageId, NodeId, TextStyle, Option<TextAlign>)> = None;
+        let mut do_fit_width = false;
+        let mut do_fit_page = false;
+        let mut new_render_quality: Option<RenderQuality> = None;
+        let mut pending_style: Option<PendingTextStyleUpdate> = None;
         let mut pending_ribbon_action: Option<InspectorAction> = None;
         let mut do_run_search = false;
         let mut do_nav_match: Option<usize> = None;
@@ -2390,15 +2564,31 @@ impl EditPdfApp {
                         ui.label("Gestione documento PDF locale offline");
                     }
                     RibbonTab::Home => {
-                        if let Some((page_id, node_id, style, align)) = text_style_target.as_ref() {
+                        if let Some((page_id, node_id, style, align, line_height)) =
+                            text_style_target.as_ref()
+                        {
                             let mut next_style = style.clone();
                             let mut next_align: Option<TextAlign> = None;
+                            let mut next_line_height: Option<f32> = None;
                             let mut style_changed = false;
 
                             egui::ComboBox::from_id_salt("ribbon_font_family")
                                 .selected_text(&next_style.font_family)
-                                .width(120.0)
+                                .width(135.0)
                                 .show_ui(ui, |ui| {
+                                    if !FONT_FAMILIES
+                                        .iter()
+                                        .any(|f| f.eq_ignore_ascii_case(&next_style.font_family))
+                                        && !next_style.font_family.is_empty()
+                                    {
+                                        let custom = next_style.font_family.clone();
+                                        ui.selectable_value(
+                                            &mut next_style.font_family,
+                                            custom.clone(),
+                                            format!("{custom} (originale)"),
+                                        );
+                                        ui.separator();
+                                    }
                                     for family in FONT_FAMILIES {
                                         if ui
                                             .selectable_value(
@@ -2423,6 +2613,24 @@ impl EditPdfApp {
                                 style_changed = true;
                             }
 
+                            egui::ComboBox::from_id_salt("ribbon_font_size_presets")
+                                .selected_text("▾")
+                                .width(34.0)
+                                .show_ui(ui, |ui| {
+                                    for preset in FONT_SIZE_PRESETS {
+                                        if ui
+                                            .selectable_value(
+                                                &mut next_style.font_size,
+                                                preset,
+                                                format!("{preset:.0} pt"),
+                                            )
+                                            .clicked()
+                                        {
+                                            style_changed = true;
+                                        }
+                                    }
+                                });
+
                             ui.separator();
 
                             if ui
@@ -2430,7 +2638,7 @@ impl EditPdfApp {
                                     egui::Button::new(egui::RichText::new("B").strong())
                                         .selected(next_style.bold),
                                 )
-                                .on_hover_text("Grassetto")
+                                .on_hover_text("Grassetto (Ctrl+B)")
                                 .clicked()
                             {
                                 next_style.bold = !next_style.bold;
@@ -2441,7 +2649,7 @@ impl EditPdfApp {
                                     egui::Button::new(egui::RichText::new("I").italics())
                                         .selected(next_style.italic),
                                 )
-                                .on_hover_text("Corsivo")
+                                .on_hover_text("Corsivo (Ctrl+I)")
                                 .clicked()
                             {
                                 next_style.italic = !next_style.italic;
@@ -2452,10 +2660,21 @@ impl EditPdfApp {
                                     egui::Button::new(egui::RichText::new("U").underline())
                                         .selected(next_style.underline),
                                 )
-                                .on_hover_text("Sottolineato")
+                                .on_hover_text("Sottolineato (Ctrl+U)")
                                 .clicked()
                             {
                                 next_style.underline = !next_style.underline;
+                                style_changed = true;
+                            }
+                            if ui
+                                .add(
+                                    egui::Button::new(egui::RichText::new("S").strikethrough())
+                                        .selected(next_style.strikethrough),
+                                )
+                                .on_hover_text("Barrato")
+                                .clicked()
+                            {
+                                next_style.strikethrough = !next_style.strikethrough;
                                 style_changed = true;
                             }
 
@@ -2465,7 +2684,11 @@ impl EditPdfApp {
                                 next_style.color.b,
                                 next_style.color.a,
                             );
-                            if ui.color_edit_button_srgba(&mut rgba).changed() {
+                            if ui
+                                .color_edit_button_srgba(&mut rgba)
+                                .on_hover_text("Colore testo")
+                                .changed()
+                            {
                                 next_style.color =
                                     Color::rgba(rgba.r(), rgba.g(), rgba.b(), rgba.a());
                                 style_changed = true;
@@ -2489,11 +2712,52 @@ impl EditPdfApp {
                                 }
                             }
 
+                            ui.separator();
+
+                            let mut cur_lh = *line_height;
+                            egui::ComboBox::from_id_salt("ribbon_line_height")
+                                .selected_text(format!("↕ {cur_lh:.2}"))
+                                .width(64.0)
+                                .show_ui(ui, |ui| {
+                                    for preset in LINE_HEIGHT_PRESETS {
+                                        if ui
+                                            .selectable_value(
+                                                &mut cur_lh,
+                                                preset,
+                                                format!("Interlinea {preset:.2}×"),
+                                            )
+                                            .clicked()
+                                        {
+                                            next_line_height = Some(preset);
+                                            style_changed = true;
+                                        }
+                                    }
+                                });
+
+                            let tracking_resp = ui
+                                .add(
+                                    egui::DragValue::new(&mut next_style.letter_spacing)
+                                        .speed(0.1)
+                                        .range(-2.0..=10.0)
+                                        .prefix("AV ")
+                                        .suffix(" pt"),
+                                )
+                                .on_hover_text("Spaziatura caratteri");
+                            if tracking_resp.changed() {
+                                style_changed = true;
+                            }
+
                             if style_changed {
-                                pending_style = Some((*page_id, *node_id, next_style, next_align));
+                                pending_style = Some((
+                                    *page_id,
+                                    *node_id,
+                                    next_style,
+                                    next_align,
+                                    next_line_height,
+                                ));
                             }
                         } else {
-                            ui.weak("Seleziona un blocco di testo per formattare");
+                            ui.weak("Seleziona o modifica un blocco di testo per formattare");
                         }
 
                         ui.separator();
@@ -2790,6 +3054,52 @@ impl EditPdfApp {
                             zoom_exact = Some(100.0);
                         }
                         if ui
+                            .add_enabled(has_file, egui::Button::new("Adatta larghezza"))
+                            .on_hover_text("Adatta lo zoom alla larghezza della pagina")
+                            .clicked()
+                        {
+                            do_fit_width = true;
+                        }
+                        if ui
+                            .add_enabled(has_file, egui::Button::new("Adatta pagina"))
+                            .on_hover_text("Mostra l'intera pagina nello schermo")
+                            .clicked()
+                        {
+                            do_fit_page = true;
+                        }
+
+                        ui.separator();
+
+                        ui.label("Qualità:");
+                        let mut selected_quality = self.render_quality;
+                        egui::ComboBox::from_id_salt("ribbon_render_quality")
+                            .selected_text(selected_quality.label())
+                            .width(110.0)
+                            .show_ui(ui, |ui| {
+                                for q in RenderQuality::ALL {
+                                    if ui
+                                        .selectable_value(&mut selected_quality, q, q.label())
+                                        .clicked()
+                                    {
+                                        new_render_quality = Some(q);
+                                    }
+                                }
+                            });
+
+                        ui.separator();
+
+                        if ui
+                            .add_enabled(
+                                has_file,
+                                egui::Button::new("Evidenzia testi")
+                                    .selected(self.highlight_text_blocks),
+                            )
+                            .on_hover_text("Mostra contorni discreti sui blocchi di testo cliccabili")
+                            .clicked()
+                        {
+                            self.highlight_text_blocks = !self.highlight_text_blocks;
+                        }
+                        if ui
                             .add_enabled(
                                 has_file,
                                 egui::Button::new("Modalità Ispettore")
@@ -2799,7 +3109,6 @@ impl EditPdfApp {
                         {
                             do_toggle_inspector = true;
                         }
-                        ui.label("Guide magnetiche & Scene Graph");
                     }
                 }
             });
@@ -2946,12 +3255,62 @@ impl EditPdfApp {
         if do_toggle_inspector {
             self.toggle_inspector_mode();
         }
-        if let Some((page_id, node_id, style, align)) = pending_style {
-            self.execute_command(
-                Box::new(StyleTextCommand::new(page_id, node_id, style, align)),
-                false,
-                Some("Stile testo aggiornato"),
+        if let Some(quality) = new_render_quality
+            && quality != self.render_quality
+        {
+            self.render_quality = quality;
+            self.page_textures.clear();
+            self.pending_pages.clear();
+            self.request_active_page_render();
+            self.status_message = format!("Qualità rendering: {}", quality.label());
+        }
+        if (do_fit_width || do_fit_page)
+            && let Some(page_index) = self.active_page_index()
+            && let Some(page) = self.document.as_ref().and_then(|d| d.pages.get(page_index))
+        {
+            let active_box = page.crop_box.unwrap_or(page.media_box);
+            let (raw_w, raw_h) = (
+                active_box.width().max(1.0) as f32,
+                active_box.height().max(1.0) as f32,
             );
+            let (pw, ph) = match page.rotation {
+                editpdf_model::Rotation::Deg90 | editpdf_model::Rotation::Deg270 => (raw_h, raw_w),
+                _ => (raw_w, raw_h),
+            };
+            let avail_w = (self.last_canvas_size.x - 48.0).max(120.0);
+            let avail_h = (self.last_canvas_size.y - 48.0).max(120.0);
+            let target_zoom = if do_fit_width {
+                (avail_w / pw) * 100.0
+            } else {
+                (avail_w / pw).min(avail_h / ph) * 100.0
+            };
+            self.set_zoom(target_zoom);
+        }
+        if let Some((page_id, node_id, style, align, line_height)) = pending_style {
+            if let Some(session) = self
+                .editing_text
+                .as_mut()
+                .filter(|s| s.page_id == page_id && s.node_id == node_id)
+            {
+                session.style = style;
+                if let Some(a) = align {
+                    session.alignment = a;
+                }
+                if let Some(lh) = line_height {
+                    session.line_height = lh;
+                }
+                self.status_message =
+                    String::from("Formattazione aggiornata (premi Conferma o Ctrl+Invio per applicare)");
+            } else {
+                self.execute_command(
+                    Box::new(
+                        StyleTextCommand::new(page_id, node_id, style, align)
+                            .with_line_height(line_height),
+                    ),
+                    false,
+                    Some("Stile testo aggiornato"),
+                );
+            }
         }
         if let Some(act) = pending_ribbon_action {
             self.apply_inspector_action(act, frame);
@@ -3873,6 +4232,7 @@ impl EditPdfApp {
         let mut pending_start_edit: Option<(PageId, NodeId)> = None;
         let mut pending_start_table_edit: Option<(PageId, NodeId, usize, usize)> = None;
         let mut pending_editor_area: Option<(egui::Rect, f32)> = None;
+        let mut pending_editor_canvas_rect: Option<egui::Rect> = None;
 
         egui::CentralPanel::default().show(ui, |ui| {
             if self.document.is_none() {
@@ -3931,6 +4291,7 @@ impl EditPdfApp {
                 return;
             };
 
+            self.last_pixels_per_point = ctx.pixels_per_point();
             self.request_active_page_render();
             self.ensure_scene_graph_extracted(page_index);
 
@@ -3941,7 +4302,10 @@ impl EditPdfApp {
                 .document
                 .as_ref()
                 .and_then(|d| d.pages.get(page_index))
-                .map(|p| (p.id, p.media_box, p.rotation))
+                .map(|p| {
+                    let active = p.crop_box.unwrap_or(p.media_box);
+                    (p.id, Rect::new(0.0, 0.0, active.width(), active.height()), p.rotation)
+                })
             else {
                 return;
             };
@@ -3985,6 +4349,8 @@ impl EditPdfApp {
                 .flatten();
 
             let viewport_size = ui.available_size();
+            self.last_canvas_size = viewport_size;
+            let canvas_rect = ui.available_rect_before_wrap();
             let pad_x = ((viewport_size.x - display_size.x) * 0.5).max(24.0);
             let pad_y = ((viewport_size.y - display_size.y) * 0.5).max(24.0);
 
@@ -4034,8 +4400,10 @@ impl EditPdfApp {
                             );
                         }
 
-                        // Layer 2: Live overlay for dirty and active selected nodes.
-                        if let Some(overlay_id) = live_overlay_tex_id {
+                        // Layer 2: Live overlay while hayro raster tile is still rendering.
+                        if texture_id.is_none()
+                            && let Some(overlay_id) = live_overlay_tex_id
+                        {
                             painter.image(
                                 overlay_id,
                                 page_rect,
@@ -4122,15 +4490,38 @@ impl EditPdfApp {
                             );
                         }
 
-                        // Hover outline & cursor icon affordance over editable nodes.
+                        // Optional subtle outline on all editable text blocks when "Evidenzia testi" is active.
+                        if self.highlight_text_blocks && !self.inspector_mode {
+                            for node in &page.nodes {
+                                if let SceneNode::TextBlock(tb) = node
+                                    && is_text_block_visible(tb)
+                                    && self.selected_node != Some(tb.id)
+                                    && let Some(bounds) = node.bounds()
+                                {
+                                    let r = page_rect_to_screen(bounds, media_box, page_rect);
+                                    painter.rect_stroke(
+                                        r,
+                                        1.0,
+                                        egui::Stroke::new(
+                                            1.0,
+                                            egui::Color32::from_rgba_unmultiplied(37, 99, 235, 80),
+                                        ),
+                                        egui::StrokeKind::Inside,
+                                    );
+                                }
+                            }
+                        }
+
+                        // Hover outline & cursor icon affordance over editable nodes (geometry-aware).
                         if self.editing_text.is_none()
                             && !self.inspector_mode
                             && let Some(hover_pos) = response.hover_pos()
-                            && let Some(hovered_node) = page.nodes.iter().rev().find(|node| {
-                                node.bounds().is_some_and(|b| {
-                                    page_rect_to_screen(b, media_box, page_rect).contains(hover_pos)
-                                })
-                            })
+                            && page_rect.contains(hover_pos)
+                            && let Some(hovered_id) = hit_test_page(
+                                page,
+                                screen_point_to_page(hover_pos, media_box, page_rect),
+                            )
+                            && let Some(hovered_node) = page.node(hovered_id)
                         {
                             if let Some(bounds) = hovered_node.bounds()
                                 && self.selected_node != Some(hovered_node.id())
@@ -4394,12 +4785,9 @@ impl EditPdfApp {
                             if page_is_pristine {
                                 pending_extract_page = Some(page_index);
                             }
-                            let hit_node = page.nodes.iter().rev().find(|node| {
-                                node.bounds().is_some_and(|b| {
-                                    page_rect_to_screen(b, media_box, page_rect)
-                                        .contains(pointer_pos)
-                                })
-                            });
+                            let page_pt = screen_point_to_page(pointer_pos, media_box, page_rect);
+                            let hit_node =
+                                hit_test_page(page, page_pt).and_then(|id| page.node(id));
                             match hit_node {
                                 Some(SceneNode::TextBlock(tb)) => {
                                     pending_start_edit = Some((page_id, tb.id));
@@ -4440,12 +4828,10 @@ impl EditPdfApp {
                             }
 
                             if !handled {
-                                let hit = page.nodes.iter().rev().find(|node| {
-                                    node.bounds().is_some_and(|b| {
-                                        page_rect_to_screen(b, media_box, page_rect)
-                                            .contains(pointer_pos)
-                                    })
-                                });
+                                let page_pt =
+                                    screen_point_to_page(pointer_pos, media_box, page_rect);
+                                let hit =
+                                    hit_test_page(page, page_pt).and_then(|id| page.node(id));
                                 if let Some(node) = hit {
                                     new_selected_node = Some(Some(node.id()));
                                     if let SceneNode::Table(tbl) = node {
@@ -4511,27 +4897,13 @@ impl EditPdfApp {
                             }
 
                             if !started_sub_drag {
-                                let hit_node = self
-                                    .selected_node
-                                    .and_then(|id| {
-                                        let node = page.node(id)?;
-                                        let bounds = node.bounds()?;
-                                        let screen_rect =
-                                            page_rect_to_screen(bounds, media_box, page_rect);
-                                        screen_rect
-                                            .contains(start_pos)
-                                            .then_some((node.id(), bounds))
-                                    })
-                                    .or_else(|| {
-                                        page.nodes.iter().rev().find_map(|node| {
-                                            let bounds = node.bounds()?;
-                                            let screen_rect =
-                                                page_rect_to_screen(bounds, media_box, page_rect);
-                                            screen_rect
-                                                .contains(start_pos)
-                                                .then_some((node.id(), bounds))
-                                        })
-                                    });
+                                let page_pt =
+                                    screen_point_to_page(start_pos, media_box, page_rect);
+                                let hit_node = hit_test_page(page, page_pt).and_then(|id| {
+                                    let node = page.node(id)?;
+                                    let bounds = node.bounds()?;
+                                    Some((node.id(), bounds))
+                                });
 
                                 if let Some((node_id, origin_bounds)) = hit_node {
                                     self.drag_state = Some(DragState {
@@ -4716,6 +5088,9 @@ impl EditPdfApp {
                             }
                         }
 
+                        if pending_editor_area.is_some() {
+                            pending_editor_canvas_rect = Some(canvas_rect);
+                        }
                         ui.add_space(pad_x);
                     });
                     ui.add_space(pad_y);
@@ -4788,40 +5163,103 @@ impl EditPdfApp {
         }
 
         // Render floating in-place text editor over the active TextBlockNode.
-        if let Some((screen_rect, font_size)) = pending_editor_area {
+        if let Some((screen_rect, _orig_font_size)) = pending_editor_area {
             let scale = self.zoom_percent / 100.0;
             let mut commit_edit = false;
             let mut cancel_edit = false;
 
             if let Some(session) = self.editing_text.as_mut() {
                 let skipped_first_frame = session.request_focus;
+                let live_font_size = session.style.font_size.max(6.0);
+                let live_text_color = egui::Color32::from_rgba_unmultiplied(
+                    session.style.color.r,
+                    session.style.color.g,
+                    session.style.color.b,
+                    session.style.color.a.max(200),
+                );
+                let font_id = if session
+                    .style
+                    .font_family
+                    .to_ascii_lowercase()
+                    .contains("courier")
+                    || session
+                        .style
+                        .font_family
+                        .to_ascii_lowercase()
+                        .contains("mono")
+                    || session
+                        .style
+                        .font_family
+                        .to_ascii_lowercase()
+                        .contains("consolas")
+                {
+                    egui::FontId::monospace((live_font_size * scale).clamp(10.0, 72.0))
+                } else {
+                    egui::FontId::proportional((live_font_size * scale).clamp(10.0, 72.0))
+                };
+
                 let area_resp = egui::Area::new(egui::Id::unique("inplace_text_editor"))
                     .order(egui::Order::Foreground)
                     .fixed_pos(screen_rect.min)
                     .show(&ctx, |ui| {
                         egui::Frame::new()
-                            .fill(egui::Color32::WHITE)
+                            .fill(egui::Color32::from_rgba_unmultiplied(248, 250, 252, 225))
                             .stroke(egui::Stroke::new(2.0, egui::Color32::from_rgb(37, 99, 235)))
                             .inner_margin(egui::Margin::same(4))
                             .show(ui, |ui| {
                                 let text_resp = ui.add(
                                     egui::TextEdit::multiline(&mut session.buffer)
-                                        .desired_width(screen_rect.width().max(120.0))
-                                        .font(egui::FontId::proportional(
-                                            (font_size * scale).clamp(10.0, 72.0),
-                                        )),
+                                        .desired_width(screen_rect.width().max(160.0))
+                                        .font(font_id)
+                                        .text_color(live_text_color),
                                 );
                                 if session.request_focus {
                                     text_resp.request_focus();
                                     session.request_focus = false;
                                 }
 
-                                ui.add_space(4.0);
+                                ui.add_space(3.0);
                                 ui.horizontal(|ui| {
-                                    if ui.button("Conferma").clicked() {
+                                    let mut tags = Vec::new();
+                                    if session.style.bold {
+                                        tags.push("B");
+                                    }
+                                    if session.style.italic {
+                                        tags.push("I");
+                                    }
+                                    if session.style.underline {
+                                        tags.push("U");
+                                    }
+                                    if session.style.strikethrough {
+                                        tags.push("S");
+                                    }
+                                    let style_summary = if tags.is_empty() {
+                                        format!(
+                                            "{} {:.0}pt",
+                                            session.style.font_family, session.style.font_size
+                                        )
+                                    } else {
+                                        format!(
+                                            "{} {:.0}pt [{}]",
+                                            session.style.font_family,
+                                            session.style.font_size,
+                                            tags.join("/")
+                                        )
+                                    };
+                                    ui.weak(style_summary);
+                                    ui.separator();
+                                    if ui
+                                        .button("Conferma")
+                                        .on_hover_text("Applica modifiche (Ctrl+Invio)")
+                                        .clicked()
+                                    {
                                         commit_edit = true;
                                     }
-                                    if ui.button("Annulla").clicked() {
+                                    if ui
+                                        .button("Annulla")
+                                        .on_hover_text("Annulla (Esc)")
+                                        .clicked()
+                                    {
                                         cancel_edit = true;
                                     }
                                 });
@@ -4829,17 +5267,30 @@ impl EditPdfApp {
                     });
 
                 if !commit_edit && !cancel_edit {
-                    let escape_pressed = ctx.input(|i| i.key_pressed(egui::Key::Escape));
+                    let (escape_pressed, ctrl_enter_pressed) = ctx.input(|i| {
+                        let cmd = i.modifiers.ctrl || i.modifiers.command;
+                        (
+                            i.key_pressed(egui::Key::Escape),
+                            cmd && i.key_pressed(egui::Key::Enter),
+                        )
+                    });
                     if escape_pressed {
                         cancel_edit = true;
+                    } else if ctrl_enter_pressed {
+                        commit_edit = true;
                     } else if !skipped_first_frame {
-                        let clicked_outside = ctx.input(|i| {
+                        // Only commit on outside-click when the click lands inside the canvas,
+                        // so clicking formatting controls in the top ribbon or right inspector
+                        // keeps the editing session open.
+                        let clicked_outside_in_canvas = ctx.input(|i| {
                             i.pointer.primary_clicked()
-                                && i.pointer
-                                    .interact_pos()
-                                    .is_some_and(|pos| !area_resp.response.rect.contains(pos))
+                                && i.pointer.interact_pos().is_some_and(|pos| {
+                                    !area_resp.response.rect.contains(pos)
+                                        && pending_editor_canvas_rect
+                                            .is_none_or(|c| c.contains(pos))
+                                })
                         });
-                        if clicked_outside {
+                        if clicked_outside_in_canvas {
                             commit_edit = true;
                         }
                     }
@@ -5299,23 +5750,25 @@ fn text_block_plain_text(tb: &TextBlockNode) -> String {
     out
 }
 
-fn rebuild_paragraphs_from_buffer(existing: &[Paragraph], buffer: &str) -> Vec<Paragraph> {
+fn rebuild_paragraphs_with_style(
+    existing: &[Paragraph],
+    buffer: &str,
+    style: &TextStyle,
+    alignment: TextAlign,
+    line_height: f32,
+) -> Vec<Paragraph> {
     buffer
         .split('\n')
         .enumerate()
         .map(|(idx, line)| {
             let template = existing.get(idx).or_else(|| existing.last());
-            let style = template
-                .and_then(|p| p.runs.first())
-                .map(|r| r.style.clone())
-                .unwrap_or_default();
             Paragraph {
                 runs: vec![TextRun {
                     text: line.to_owned(),
-                    style,
+                    style: style.clone(),
                 }],
-                alignment: template.map_or(TextAlign::Left, |p| p.alignment),
-                line_height: template.map_or(1.2_f32, |p| p.line_height),
+                alignment,
+                line_height: line_height.max(0.8),
                 space_before: template.map_or(0.0_f32, |p| p.space_before),
                 space_after: template.map_or(0.0_f32, |p| p.space_after),
             }

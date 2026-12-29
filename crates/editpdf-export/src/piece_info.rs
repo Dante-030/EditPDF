@@ -185,20 +185,39 @@ fn serialize_text_block_piece_info(tb: &TextBlockNode) -> Dictionary {
         .next()
         .map(|r| &r.style);
 
+    let font_family = first_style
+        .map(|s| s.font_family.as_str())
+        .filter(|s| !s.is_empty())
+        .unwrap_or("Helvetica");
     let font_size = first_style.map_or(12.0_f32, |s| s.font_size);
     let bold = first_style.is_some_and(|s| s.bold);
     let italic = first_style.is_some_and(|s| s.italic);
     let underline = first_style.is_some_and(|s| s.underline);
+    let strikethrough = first_style.is_some_and(|s| s.strikethrough);
+    let letter_spacing = first_style.map_or(0.0_f32, |s| s.letter_spacing);
     let color = first_style.map_or(Color::BLACK, |s| s.color);
+    let first_para = tb.paragraphs.first();
+    let line_height = first_para.map_or(1.2_f32, |p| p.line_height);
+    let alignment = match first_para.map_or(editpdf_model::TextAlign::Left, |p| p.alignment) {
+        editpdf_model::TextAlign::Left => "Left",
+        editpdf_model::TextAlign::Center => "Center",
+        editpdf_model::TextAlign::Right => "Right",
+        editpdf_model::TextAlign::Justify => "Justify",
+    };
 
     dictionary! {
         "Kind" => Object::Name(b"TextBlock".to_vec()),
         "Bounds" => Object::Array(bounds),
         "Text" => Object::String(text.into_bytes(), StringFormat::Literal),
+        "FontFamily" => Object::String(font_family.as_bytes().to_vec(), StringFormat::Literal),
         "FontSize" => Object::Real(font_size),
         "Bold" => Object::Boolean(bold),
         "Italic" => Object::Boolean(italic),
         "Underline" => Object::Boolean(underline),
+        "Strikethrough" => Object::Boolean(strikethrough),
+        "LetterSpacing" => Object::Real(letter_spacing),
+        "LineHeight" => Object::Real(line_height),
+        "Alignment" => Object::String(alignment.as_bytes().to_vec(), StringFormat::Literal),
         "Color" => color_to_array(color),
     }
 }

@@ -72,6 +72,8 @@ pub struct TextStyle {
     pub bold: bool,
     pub italic: bool,
     pub underline: bool,
+    #[serde(default)]
+    pub strikethrough: bool,
     pub color: Color,
     pub letter_spacing: f32,
 }
@@ -80,11 +82,12 @@ impl Default for TextStyle {
     fn default() -> Self {
         Self {
             font_ref: None,
-            font_family: String::from("sans-serif"),
+            font_family: String::from("Helvetica"),
             font_size: 12.0,
             bold: false,
             italic: false,
             underline: false,
+            strikethrough: false,
             color: Color::BLACK,
             letter_spacing: 0.0,
         }
@@ -125,6 +128,9 @@ impl Default for Paragraph {
 pub struct TextBlockNode {
     pub id: NodeId,
     pub origin: Option<StreamOrigin>,
+    /// Additional content-stream origins absorbed when multiple PDF text fragments are clustered
+    /// into this block.
+    pub extra_origins: Vec<StreamOrigin>,
     pub dirty: bool,
     pub bounds: Rect,
     pub transform: Affine,
@@ -266,7 +272,12 @@ impl SceneNode {
     #[must_use]
     pub fn collect_origins(&self) -> Vec<StreamOrigin> {
         match self {
-            Self::TextBlock(n) => n.origin.iter().cloned().collect(),
+            Self::TextBlock(n) => n
+                .origin
+                .iter()
+                .chain(n.extra_origins.iter())
+                .cloned()
+                .collect(),
             Self::Table(n) => n.origins.clone(),
             Self::Image(n) => n.origin.iter().cloned().collect(),
             Self::VectorPath(n) => n.origin.iter().cloned().collect(),

@@ -372,6 +372,7 @@ mod tests {
         page.nodes.push(SceneNode::TextBlock(TextBlockNode {
             id: NodeId(10),
             origin: None,
+            extra_origins: Vec::new(),
             dirty: false,
             bounds: Rect::new(40.0, 40.0, 300.0, 120.0),
             transform: Affine::IDENTITY,

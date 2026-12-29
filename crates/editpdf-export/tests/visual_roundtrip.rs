@@ -93,6 +93,7 @@ fn make_text_block(id: u64, bounds: Rect, text: &str) -> TextBlockNode {
     TextBlockNode {
         id: NodeId(id),
         origin: None,
+        extra_origins: Vec::new(),
         dirty: true,
         bounds,
         transform: Affine::IDENTITY,
@@ -350,6 +351,7 @@ fn ctm_flipped_pdf_added_text_renders_right_side_up() {
         SceneNode::TextBlock(TextBlockNode {
             id,
             origin: None,
+            extra_origins: Vec::new(),
             dirty: true,
             bounds: Rect::new(30.0, 60.0, 180.0, 120.0),
             transform: Affine::IDENTITY,
@@ -479,6 +481,7 @@ fn full_user_editing_workflow_roundtrip() {
         content: TextBlockNode {
             id: NodeId(0),
             origin: None,
+            extra_origins: Vec::new(),
             dirty: false,
             bounds: Rect::ZERO,
             transform: Affine::IDENTITY,
@@ -594,4 +597,271 @@ fn full_user_editing_workflow_roundtrip() {
         .expect("exported workflow PDF renders cleanly");
     assert_eq!(rendered.width, 300);
     assert_eq!(rendered.height, 300);
+}
+
+#[test]
+fn delete_text_over_colored_background_preserves_background_pixel_identically() {
+    use editpdf_model::DeleteNodeCommand;
+
+    // A 240x160 page with a solid warm-blue banner across y=40..120 (PDF y=40..120)
+    // and black text drawn on top of the colored banner.
+    let bg_only_stream = b"0.2 0.45 0.85 rg 10 40 220 80 re f";
+    let with_text_stream =
+        b"0.2 0.45 0.85 rg 10 40 220 80 re f 0 0 0 rg BT /F1 16 Tf 30 74 Td (Delete Me) Tj ET";
+
+    let bg_only_pdf = build_minimal_pdf(&[(240, 160, bg_only_stream)]);
+    let orig_pdf = build_minimal_pdf(&[(240, 160, with_text_stream)]);
+
+    let mut doc =
+        load_document(orig_pdf, &ImportOptions::default()).expect("load_document succeeds");
+    extract_page_scene_graph(&mut doc, 0, None).expect("extract_page_scene_graph succeeds");
+
+    let page_id = doc.pages[0].id;
+    let text_id = doc.pages[0]
+        .nodes
+        .iter()
+        .find_map(|n| match n {
+            SceneNode::TextBlock(tb) => Some(tb.id),
+            _ => None,
+        })
+        .expect("extracted text block must exist");
+
+    doc.execute_command(Box::new(DeleteNodeCommand::new(page_id, text_id)))
+        .expect("DeleteNodeCommand succeeds");
+
+    let exported = PdfExporter
+        .export_to_bytes(&doc, &SaveOptions::default())
+        .expect("export succeeds");
+
+    let expected_bg =
+        render_page_rgba(Arc::new(bg_only_pdf), None, 0, 1.0).expect("bg-only renders");
+    let after_delete =
+        render_page_rgba(Arc::new(exported), None, 0, 1.0).expect("after-delete renders");
+
+    let diff = compare_tiles(&expected_bg, &after_delete, None).expect("compare_tiles succeeds");
+    assert_eq!(
+        diff.differing_pixels, 0,
+        "deleting text over a colored background must leave ZERO white boxes and match the background pixel-for-pixel (SSIM={})",
+        diff.ssim
+    );
+}
+
+#[test]
+fn edit_text_over_colored_background_emits_no_white_box() {
+    let stream =
+        b"0.95 0.80 0.25 rg 10 40 220 80 re f 0.1 0.1 0.1 rg BT /F1 14 Tf 30 76 Td (Old Title) Tj ET";
+    let pdf_bytes = build_minimal_pdf(&[(240, 160, stream)]);
+
+    let mut doc =
+        load_document(pdf_bytes, &ImportOptions::default()).expect("load_document succeeds");
+    extract_page_scene_graph(&mut doc, 0, None).expect("extract_page_scene_graph succeeds");
+
+    let page_id = doc.pages[0].id;
+    let (text_id, orig_style) = doc.pages[0]
+        .nodes
+        .iter()
+        .find_map(|n| match n {
+            SceneNode::TextBlock(tb) => Some((
+                tb.id,
+                tb.paragraphs[0].runs[0].style.clone(),
+            )),
+            _ => None,
+        })
+        .expect("extracted text block must exist");
+
+    doc.execute_command(Box::new(EditTextCommand::new(
+        page_id,
+        text_id,
+        vec![Paragraph {
+            runs: vec![TextRun {
+                text: String::from("New"),
+                style: orig_style,
+            }],
+            ..Paragraph::default()
+        }],
+    )))
+    .expect("EditTextCommand succeeds");
+
+    let exported = PdfExporter
+        .export_to_bytes(&doc, &SaveOptions::default())
+        .expect("export succeeds");
+
+    let rendered = render_page_rgba(Arc::new(exported), None, 0, 1.0).expect("renders cleanly");
+
+    // Verify zero pure-white pixels appear anywhere inside the yellow banner interior (x=20..220, y=50..110).
+    let mut white_pixels_in_banner = 0usize;
+    for y in 50..110u32 {
+        for x in 20..220u32 {
+            let idx = ((y * rendered.width + x) * 4) as usize;
+            let r = rendered.pixels_rgba[idx];
+            let g = rendered.pixels_rgba[idx + 1];
+            let b = rendered.pixels_rgba[idx + 2];
+            if r > 245 && g > 245 && b > 245 {
+                white_pixels_in_banner += 1;
+            }
+        }
+    }
+    assert_eq!(
+        white_pixels_in_banner, 0,
+        "editing text over a colored background must NOT produce any white box pixels"
+    );
+}
+
+#[test]
+fn import_preserves_original_font_style_and_exports_word_formatting() {
+    use lopdf::dictionary;
+
+    // Build a PDF with Times-BoldItalic font so we verify real PDF font metadata extraction.
+    let mut pdf = lopdf::Document::with_version("1.7");
+    let pages_id = pdf.new_object_id();
+    let font_id = pdf.add_object(dictionary! {
+        "Type" => "Font",
+        "Subtype" => "Type1",
+        "BaseFont" => "Times-BoldItalic",
+    });
+    let stream = b"0.8 0.1 0.1 rg BT /F1 18 Tf 30 140 Td (Styled Heading) Tj ET";
+    let content_id = pdf.add_object(lopdf::Stream::new(lopdf::Dictionary::new(), stream.to_vec()));
+    let page_id_obj = pdf.add_object(dictionary! {
+        "Type" => "Page",
+        "Parent" => pages_id,
+        "MediaBox" => vec![0.into(), 0.into(), 300.into(), 200.into()],
+        "Resources" => dictionary! {
+            "Font" => dictionary! { "F1" => font_id },
+        },
+        "Contents" => content_id,
+    });
+    pdf.objects.insert(
+        pages_id,
+        lopdf::Object::Dictionary(dictionary! {
+            "Type" => "Pages",
+            "Kids" => vec![lopdf::Object::Reference(page_id_obj)],
+            "Count" => 1,
+        }),
+    );
+    let catalog_id = pdf.add_object(dictionary! {
+        "Type" => "Catalog",
+        "Pages" => pages_id,
+    });
+    pdf.trailer.set("Root", catalog_id);
+    let mut pdf_bytes = Vec::new();
+    pdf.save_to(&mut pdf_bytes).expect("save test PDF");
+
+    let mut doc =
+        load_document(pdf_bytes, &ImportOptions::default()).expect("load_document succeeds");
+    extract_page_scene_graph(&mut doc, 0, None).expect("extract_page_scene_graph succeeds");
+
+    let page_id = doc.pages[0].id;
+    let (node_id, extracted_style) = doc.pages[0]
+        .nodes
+        .iter()
+        .find_map(|n| match n {
+            SceneNode::TextBlock(tb) => Some((tb.id, tb.paragraphs[0].runs[0].style.clone())),
+            _ => None,
+        })
+        .expect("extracted text block must exist");
+
+    assert_eq!(extracted_style.font_family, "Times New Roman");
+    assert!(extracted_style.bold, "bold should be extracted from Times-BoldItalic");
+    assert!(extracted_style.italic, "italic should be extracted from Times-BoldItalic");
+    assert!(
+        (extracted_style.font_size - 18.0).abs() < 0.5,
+        "font_size should be ~18pt, got {}",
+        extracted_style.font_size
+    );
+    assert!(
+        extracted_style.color.r > 180 && extracted_style.color.g < 50,
+        "red text color should be extracted, got {:?}",
+        extracted_style.color
+    );
+
+    // Apply Word-like strikethrough + Courier New + line_height and export.
+    let mut new_style = extracted_style;
+    new_style.font_family = String::from("Courier New");
+    new_style.strikethrough = true;
+    new_style.underline = true;
+
+    doc.execute_command(Box::new(
+        StyleTextCommand::new(page_id, node_id, new_style, Some(TextAlign::Center))
+            .with_line_height(Some(1.5)),
+    ))
+    .expect("StyleTextCommand succeeds");
+
+    let exported = PdfExporter
+        .export_to_bytes(&doc, &SaveOptions::default())
+        .expect("export succeeds");
+
+    let reloaded = lopdf::Document::load_mem(&exported).expect("reloaded PDF must be valid");
+    let p0 = reloaded.page_iter().next().expect("page 0");
+    let content_str = String::from_utf8_lossy(&reloaded.get_page_content(p0)).into_owned();
+    assert!(
+        content_str.contains("/F_EditPdf_CourBI"),
+        "expected Courier-BoldOblique resource name in content stream, got:\n{content_str}"
+    );
+    let rendered = render_page_rgba(Arc::new(exported), None, 0, 1.0).expect("renders cleanly");
+    assert_eq!(rendered.width, 300);
+    assert_eq!(rendered.height, 200);
+}
+
+#[test]
+fn nested_card_borders_and_invisible_layers_never_block_clicking_text() {
+    use editpdf_model::hit_test_page;
+
+    // Reproduces Page 1 of a card-based document:
+    // 1. Full-page white background fill
+    // 2. Invisible text (rendering mode 3 Tr) that must NOT be extracted
+    // 3. Visible title + card text
+    // 4. Stroked outer container border AND stroked inner card border drawn AFTER the text
+    let stream = concat!(
+        "1 1 1 rg 0 0 595 842 re f\n",
+        "BT 3 Tr /F1 20 Tf 60 720 Td (Invisible OCR Layer) Tj 0 Tr ET\n",
+        "0.1 0.15 0.25 rg BT /F1 22 Tf 60 720 Td (Schemi Completi di Grammatica) Tj ET\n",
+        "0.1 0.15 0.25 rg BT /F1 14 Tf 75 620 Td (1. Morfologia del Nome) Tj ET\n",
+        // Inner card stroked border drawn AFTER text
+        "0.7 0.75 0.8 RG 1 w 55 580 240 80 re S\n",
+        // Outer big frame stroked border drawn LAST (highest z-order!)
+        "0.15 0.25 0.4 RG 2 w 35 500 525 290 re S\n",
+    );
+
+    let pdf_bytes = build_minimal_pdf(&[(595, 842, stream.as_bytes())]);
+    let mut doc =
+        load_document(pdf_bytes, &ImportOptions::default()).expect("load_document succeeds");
+    extract_page_scene_graph(&mut doc, 0, None).expect("extract_page_scene_graph succeeds");
+
+    let page = &doc.pages[0];
+
+    // Negative check: invisible 3 Tr text must NOT appear in the extracted scene graph.
+    let has_invisible_text = page.nodes.iter().any(|n| match n {
+        SceneNode::TextBlock(tb) => tb
+            .paragraphs
+            .iter()
+            .flat_map(|p| p.runs.iter())
+            .any(|r| r.text.contains("Invisible OCR")),
+        _ => false,
+    });
+    assert!(
+        !has_invisible_text,
+        "PDF invisible text (3 Tr) must be filtered out during import"
+    );
+
+    // Positive check 1: clicking directly on the title hits the TextBlock immediately (not the outer border!).
+    // PDF y=720 on height 842 -> top-down y ≈ 110.
+    let title_hit = hit_test_page(page, Point::new(140.0, 112.0))
+        .and_then(|id| page.node(id))
+        .expect("clicking title must hit a node");
+    assert!(
+        matches!(title_hit, SceneNode::TextBlock(_)),
+        "expected TextBlock on first click over title, got {}",
+        title_hit.kind_name()
+    );
+
+    // Positive check 2: clicking on card 1 heading hits the TextBlock immediately (not inner/outer borders!).
+    // PDF y=620 on height 842 -> top-down y ≈ 214.
+    let card_hit = hit_test_page(page, Point::new(140.0, 214.0))
+        .and_then(|id| page.node(id))
+        .expect("clicking card heading must hit a node");
+    assert!(
+        matches!(card_hit, SceneNode::TextBlock(_)),
+        "expected TextBlock on first click over card heading, got {}",
+        card_hit.kind_name()
+    );
 }

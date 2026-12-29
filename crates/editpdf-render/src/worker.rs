@@ -263,4 +263,75 @@ mod tests {
             (tile.width * tile.height * 4) as usize
         );
     }
+
+    fn custom_page_pdf(media_box: &str, extra_page_entries: &str) -> Vec<u8> {
+        let mut out = Vec::new();
+        out.extend_from_slice(b"%PDF-1.4\n");
+        let obj1 = out.len();
+        out.extend_from_slice(b"1 0 obj\n<< /Type /Catalog /Pages 2 0 R >>\nendobj\n");
+        let obj2 = out.len();
+        out.extend_from_slice(b"2 0 obj\n<< /Type /Pages /Kids [3 0 R] /Count 1 >>\nendobj\n");
+        let obj3 = out.len();
+        out.extend_from_slice(
+            format!(
+                "3 0 obj\n<< /Type /Page /Parent 2 0 R /MediaBox {media_box} {extra_page_entries} >>\nendobj\n"
+            )
+            .as_bytes(),
+        );
+        let xref = out.len();
+        out.extend_from_slice(
+            format!(
+                "xref\n0 4\n0000000000 65535 f \n{obj1:010} 00000 n \n{obj2:010} 00000 n \n{obj3:010} 00000 n \ntrailer\n<< /Size 4 /Root 1 0 R >>\nstartxref\n{xref}\n%%EOF\n"
+            )
+            .as_bytes(),
+        );
+        out
+    }
+
+    #[test]
+    fn render_hidpi_rotated_cropped_and_huge_pages_pass() {
+        // 1. HiDPI 2x supersampling doubles pixel dimensions.
+        let pdf_bytes = Arc::new(minimal_valid_pdf());
+        let tile_2x = render_page_rgba(pdf_bytes, None, 0, 2.0).expect("2x render succeeds");
+        assert_eq!(tile_2x.width, 400);
+        assert_eq!(tile_2x.height, 200);
+
+        // 2. Rotated page (/Rotate 90) swaps rendered width and height.
+        let rot_pdf = Arc::new(custom_page_pdf("[0 0 200 100]", "/Rotate 90"));
+        let rot_tile = render_page_rgba(rot_pdf, None, 0, 1.0).expect("rotated page renders");
+        assert_eq!(rot_tile.width, 100);
+        assert_eq!(rot_tile.height, 200);
+
+        // 3. Non-zero /CropBox renders exact cropped region dimensions.
+        let crop_pdf = Arc::new(custom_page_pdf("[0 0 300 400]", "/CropBox [50 50 250 350]"));
+        let crop_tile = render_page_rgba(crop_pdf, None, 0, 1.0).expect("cropped page renders");
+        assert_eq!(crop_tile.width, 200);
+        assert_eq!(crop_tile.height, 300);
+
+        // 4. Huge architectural blueprint page clamps safely to MAX_RENDER_DIMENSION without panic.
+        let huge_pdf = Arc::new(custom_page_pdf("[0 0 12000 6000]", ""));
+        let huge_tile = render_page_rgba(huge_pdf, None, 0, 2.0).expect("huge page clamps safely");
+        assert!(huge_tile.width <= MAX_RENDER_DIMENSION as u32);
+        assert!(huge_tile.height <= MAX_RENDER_DIMENSION as u32);
+        assert!(huge_tile.width > 0 && huge_tile.height > 0);
+    }
+
+    #[test]
+    fn render_invalid_inputs_must_fail_cleanly() {
+        let pdf_bytes = Arc::new(minimal_valid_pdf());
+
+        for bad_scale in [0.0_f32, -1.5, f32::NAN, f32::INFINITY, f32::NEG_INFINITY] {
+            let err = render_page_rgba(pdf_bytes.clone(), None, 0, bad_scale)
+                .expect_err("invalid scale must fail");
+            assert!(matches!(err, RenderError::Rasterize(_)));
+        }
+
+        let oob = render_page_rgba(pdf_bytes, None, 99, 1.0)
+            .expect_err("out-of-range page must fail");
+        assert!(matches!(oob, RenderError::PageOutOfRange(99)));
+
+        let corrupt = render_page_rgba(Arc::new(b"not a pdf".to_vec()), None, 0, 1.0)
+            .expect_err("corrupted PDF must fail");
+        assert!(matches!(corrupt, RenderError::Rasterize(_)));
+    }
 }
