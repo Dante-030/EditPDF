@@ -30,13 +30,13 @@ tracing-subscriber = { version = "0.3", features = ["env-filter"] }
 serde = { version = "1", features = ["derive"] }
 
 # Geometry & 2D
-kurbo = "0.11"
+kurbo = "0.13"
 tiny-skia = "0.11"
 
 # PDF stack (100% Pure Rust)
 hayro = "0.9"
 hayro-syntax = "0.9"
-hayro-interpret = "0.10"
+hayro-interpret = "0.9"
 lopdf = "0.47"
 pdf-writer = "0.16"
 

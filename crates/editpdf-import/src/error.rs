@@ -19,6 +19,10 @@ pub enum ImportError {
     #[error("invalid password for encrypted PDF")]
     InvalidPassword,
 
+    /// Requested page index is outside the bounds of the document.
+    #[error("page index {0} is out of range")]
+    PageOutOfRange(usize),
+
     /// The PDF relies on a feature not yet supported by the importer.
     #[error("unsupported PDF feature: {0}")]
     UnsupportedFeature(String),

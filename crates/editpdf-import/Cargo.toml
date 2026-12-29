@@ -7,6 +7,10 @@ authors.workspace = true
 
 [dependencies]
 editpdf-model = { workspace = true }
+hayro-syntax = { workspace = true }
+hayro-interpret = { workspace = true }
+lopdf = { workspace = true }
+kurbo = { workspace = true }
 thiserror = { workspace = true }
 tracing = { workspace = true }
 

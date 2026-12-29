@@ -1,4 +1,4 @@
-use kurbo::{Affine, BezPath, Rect, Vec2};
+use kurbo::{Affine, BezPath, Rect, Shape, Vec2};
 use serde::{Deserialize, Serialize};
 
 use crate::document::{FontResourceId, ImageResourceId};
@@ -176,6 +176,51 @@ impl SceneNode {
             Self::Image(n) => n.id,
             Self::VectorPath(n) => n.id,
             Self::Group(n) => n.id,
+        }
+    }
+
+    /// Returns a short display name for the node variant.
+    #[must_use]
+    pub const fn kind_name(&self) -> &'static str {
+        match self {
+            Self::TextBlock(_) => "TextBlock",
+            Self::Table(_) => "Table",
+            Self::Image(_) => "Image",
+            Self::VectorPath(_) => "VectorPath",
+            Self::Group(_) => "Group",
+        }
+    }
+
+    /// Computes the axis-aligned bounding box of this node in page coordinates, if non-empty.
+    #[must_use]
+    pub fn bounds(&self) -> Option<Rect> {
+        match self {
+            Self::TextBlock(n) => Some(n.transform.transform_rect_bbox(n.bounds)),
+            Self::Table(n) => Some(n.bounds),
+            Self::Image(n) => Some(
+                n.transform
+                    .transform_rect_bbox(Rect::new(0.0, 0.0, 1.0, 1.0)),
+            ),
+            Self::VectorPath(n) => {
+                let b = n.to_bez_path().bounding_box();
+                if b.area() > 0.0 || b.width() > 0.0 || b.height() > 0.0 {
+                    Some(n.transform.transform_rect_bbox(b))
+                } else {
+                    None
+                }
+            }
+            Self::Group(n) => {
+                let mut union: Option<Rect> = None;
+                for child in &n.children {
+                    if let Some(child_rect) = child.bounds() {
+                        union = Some(match union {
+                            Some(acc) => acc.union(child_rect),
+                            None => child_rect,
+                        });
+                    }
+                }
+                union.map(|r| n.transform.transform_rect_bbox(r))
+            }
         }
     }
 
