@@ -152,12 +152,58 @@ pub fn extract_page_scene_graph(
     {
         let saved_bounds: Vec<Rect> = saved_nodes.iter().filter_map(SceneNode::bounds).collect();
 
+        // Transfer exact PDF StreamOrigins from extracted nodes covered by PieceInfo nodes so
+        // subsequent edits/moves/deletes on reopened documents surgically suppress the stream.
+        for saved in &mut saved_nodes {
+            let Some(sb) = saved.bounds() else {
+                continue;
+            };
+            match saved {
+                SceneNode::TextBlock(saved_tb) => {
+                    for extracted in &nodes {
+                        if let SceneNode::TextBlock(_) = extracted
+                            && extracted.bounds().is_some_and(|eb| rects_overlap(eb, sb))
+                        {
+                            for origin in extracted.collect_origins() {
+                                if saved_tb.origin.is_none() {
+                                    saved_tb.origin = Some(origin);
+                                } else if saved_tb.origin.as_ref() != Some(&origin)
+                                    && !saved_tb.extra_origins.contains(&origin)
+                                {
+                                    saved_tb.extra_origins.push(origin);
+                                }
+                            }
+                        }
+                    }
+                }
+                SceneNode::Table(saved_tbl) => {
+                    for extracted in &nodes {
+                        if matches!(
+                            extracted,
+                            SceneNode::Table(_)
+                                | SceneNode::TextBlock(_)
+                                | SceneNode::VectorPath(_)
+                        ) && extracted.bounds().is_some_and(|eb| rects_overlap(eb, sb))
+                        {
+                            for origin in extracted.collect_origins() {
+                                if !saved_tbl.origins.contains(&origin) {
+                                    saved_tbl.origins.push(origin);
+                                }
+                            }
+                        }
+                    }
+                }
+                _ => {}
+            }
+        }
+
+        // Only replace extracted nodes that actually overlap a saved PieceInfo node; preserve
+        // all untouched TextBlocks and Tables on the rest of the page!
         nodes.retain(|node| match node {
             SceneNode::Image(_) | SceneNode::Group(_) => true,
-            SceneNode::VectorPath(_) => node
+            SceneNode::VectorPath(_) | SceneNode::Table(_) | SceneNode::TextBlock(_) => node
                 .bounds()
-                .is_none_or(|vp_rect| !saved_bounds.iter().any(|sb| rects_overlap(vp_rect, *sb))),
-            SceneNode::Table(_) | SceneNode::TextBlock(_) => false,
+                .is_none_or(|rect| !saved_bounds.iter().any(|sb| rects_overlap(rect, *sb))),
         });
 
         let id_offset = nodes.iter().map(|n| n.id().0).max().unwrap_or(0);

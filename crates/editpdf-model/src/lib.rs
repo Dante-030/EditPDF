@@ -18,8 +18,8 @@ pub use command::{
     EditCommand, EditTableCellCommand, EditTextCommand, InsertBezierPointCommand,
     InsertPageCommand, InsertTableColumnCommand, InsertTableRowCommand, MoveNodeCommand,
     ReorderNodeZOrderCommand, ReorderPageCommand, ReplaceImageCommand, ReplaceTextBatchCommand,
-    ResizeNodeCommand, ResizeTableColumnCommand, ResizeTableRowCommand, RotatePageCommand,
-    StyleTableCellCommand, StyleTextCommand, StyleVectorCommand, UndoRedoStack,
+    ResizeNodeCommand, ResizeTableColumnCommand, ResizeTableRowCommand, ResizeTextBlockCommand,
+    RotatePageCommand, StyleTableCellCommand, StyleTextCommand, StyleVectorCommand, UndoRedoStack,
 };
 pub use document::{
     Document, DocumentMetadata, FontResource, FontResourceId, ImageResource, ImageResourceId,

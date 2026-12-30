@@ -326,8 +326,8 @@ mod tests {
             assert!(matches!(err, RenderError::Rasterize(_)));
         }
 
-        let oob = render_page_rgba(pdf_bytes, None, 99, 1.0)
-            .expect_err("out-of-range page must fail");
+        let oob =
+            render_page_rgba(pdf_bytes, None, 99, 1.0).expect_err("out-of-range page must fail");
         assert!(matches!(oob, RenderError::PageOutOfRange(99)));
 
         let corrupt = render_page_rgba(Arc::new(b"not a pdf".to_vec()), None, 0, 1.0)

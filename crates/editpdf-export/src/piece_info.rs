@@ -170,11 +170,12 @@ fn serialize_table_piece_info(table: &TableNode) -> Dictionary {
 }
 
 fn serialize_text_block_piece_info(tb: &TextBlockNode) -> Dictionary {
+    let page_bounds = tb.transform.transform_rect_bbox(tb.bounds);
     let bounds = vec![
-        Object::Real(tb.bounds.x0 as f32),
-        Object::Real(tb.bounds.y0 as f32),
-        Object::Real(tb.bounds.x1 as f32),
-        Object::Real(tb.bounds.y1 as f32),
+        Object::Real(page_bounds.x0 as f32),
+        Object::Real(page_bounds.y0 as f32),
+        Object::Real(page_bounds.x1 as f32),
+        Object::Real(page_bounds.y1 as f32),
     ];
 
     let text = extract_plain_text(tb);

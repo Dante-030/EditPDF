@@ -22,6 +22,20 @@ pub(crate) struct PdfTextOpInfo {
     pub italic: bool,
 }
 
+/// Content-stream provenance and page-space bounding box for an image or vector-path operator.
+#[derive(Clone, Debug)]
+pub(crate) struct PdfGeomOpInfo {
+    pub origin: StreamOrigin,
+    pub bounds: Rect,
+}
+
+#[derive(Default, Debug)]
+struct PdfPageOps {
+    text_ops: Vec<PdfTextOpInfo>,
+    image_ops: Vec<PdfGeomOpInfo>,
+    vector_ops: Vec<PdfGeomOpInfo>,
+}
+
 #[derive(Clone, Debug)]
 struct ResolvedFontStyle {
     font_family: String,
@@ -58,9 +72,9 @@ impl Default for GState {
     }
 }
 
-/// Enriches raw `SceneNode::TextBlock` fragments extracted by `SceneGraphBuilderDevice`
-/// with their real PDF font metadata (`font_family`, `bold`, `italic`) and exact `lopdf`
-/// `StreamOrigin` (including Form XObject paths).
+/// Enriches raw `SceneNode`s (`TextBlock`, `Image`, `VectorPath`) extracted by
+/// `SceneGraphBuilderDevice` with their real PDF font metadata (`font_family`, `bold`, `italic`)
+/// and exact `lopdf` `StreamOrigin` (including Form XObject paths).
 pub(crate) fn enrich_text_nodes_from_pdf(
     source_bytes: &[u8],
     password: Option<&str>,
@@ -68,7 +82,17 @@ pub(crate) fn enrich_text_nodes_from_pdf(
     active_box: Rect,
     nodes: &mut [SceneNode],
 ) {
-    let ops = extract_page_text_ops(source_bytes, password, source_page_index, active_box);
+    let Some(page_ops) = extract_page_ops(source_bytes, password, source_page_index, active_box)
+    else {
+        return;
+    };
+
+    enrich_text_blocks(&page_ops.text_ops, nodes);
+    enrich_image_nodes(&page_ops.image_ops, nodes);
+    enrich_vector_nodes(&page_ops.vector_ops, nodes);
+}
+
+fn enrich_text_blocks(ops: &[PdfTextOpInfo], nodes: &mut [SceneNode]) {
     if ops.is_empty() {
         return;
     }
@@ -149,12 +173,96 @@ pub(crate) fn enrich_text_nodes_from_pdf(
     }
 }
 
-fn extract_page_text_ops(
+fn rect_match_score(a: Rect, b: Rect, max_corner_tol: f64) -> Option<f64> {
+    let dx0 = (a.x0 - b.x0).abs();
+    let dy0 = (a.y0 - b.y0).abs();
+    let dx1 = (a.x1 - b.x1).abs();
+    let dy1 = (a.y1 - b.y1).abs();
+    if dx0 <= max_corner_tol
+        && dy0 <= max_corner_tol
+        && dx1 <= max_corner_tol
+        && dy1 <= max_corner_tol
+    {
+        Some(dx0 * dx0 + dy0 * dy0 + dx1 * dx1 + dy1 * dy1)
+    } else {
+        None
+    }
+}
+
+fn match_geom_op(
+    bounds: Rect,
+    ops: &[PdfGeomOpInfo],
+    used: &mut [bool],
+    max_corner_tol: f64,
+) -> Option<StreamOrigin> {
+    let mut best_idx: Option<usize> = None;
+    let mut best_score = f64::INFINITY;
+
+    for (idx, op) in ops.iter().enumerate() {
+        if used[idx] {
+            continue;
+        }
+        if let Some(score) = rect_match_score(bounds, op.bounds, max_corner_tol)
+            && score < best_score
+        {
+            best_score = score;
+            best_idx = Some(idx);
+        }
+    }
+
+    if let Some(idx) = best_idx {
+        used[idx] = true;
+        return Some(ops[idx].origin.clone());
+    }
+
+    // Tight fallback to already-used ops (e.g. if a single PDF op produced multiple nodes).
+    let tight_tol = (max_corner_tol * 0.25).min(1.5);
+    let mut fallback_idx: Option<usize> = None;
+    let mut fallback_score = f64::INFINITY;
+    for (idx, op) in ops.iter().enumerate() {
+        if let Some(score) = rect_match_score(bounds, op.bounds, tight_tol)
+            && score < fallback_score
+        {
+            fallback_score = score;
+            fallback_idx = Some(idx);
+        }
+    }
+
+    fallback_idx.map(|idx| ops[idx].origin.clone())
+}
+
+fn enrich_image_nodes(ops: &[PdfGeomOpInfo], nodes: &mut [SceneNode]) {
+    let mut used = vec![false; ops.len()];
+    for node in nodes.iter_mut() {
+        let Some(bounds) = node.bounds() else {
+            continue;
+        };
+        let SceneNode::Image(img) = node else {
+            continue;
+        };
+        img.origin = match_geom_op(bounds, ops, &mut used, 12.0);
+    }
+}
+
+fn enrich_vector_nodes(ops: &[PdfGeomOpInfo], nodes: &mut [SceneNode]) {
+    let mut used = vec![false; ops.len()];
+    for node in nodes.iter_mut() {
+        let Some(bounds) = node.bounds() else {
+            continue;
+        };
+        let SceneNode::VectorPath(vp) = node else {
+            continue;
+        };
+        vp.origin = match_geom_op(bounds, ops, &mut used, 6.0);
+    }
+}
+
+fn extract_page_ops(
     source_bytes: &[u8],
     password: Option<&str>,
     source_page_index: usize,
     active_box: Rect,
-) -> Vec<PdfTextOpInfo> {
+) -> Option<PdfPageOps> {
     let lopdf_doc = match password {
         Some(pw) => LopdfDocument::load_mem_with_options(
             source_bytes,
@@ -163,20 +271,18 @@ fn extract_page_text_ops(
         None => LopdfDocument::load_mem(source_bytes),
     };
     let Ok(doc) = lopdf_doc else {
-        return Vec::new();
+        return None;
     };
 
-    let Some(page_id) = doc.page_iter().nth(source_page_index) else {
-        return Vec::new();
-    };
+    let page_id = doc.page_iter().nth(source_page_index)?;
 
     let raw_stream = doc.get_page_content(page_id);
     if raw_stream.is_empty() {
-        return Vec::new();
+        return None;
     }
 
     let page_resources = resolve_page_resources(&doc, page_id);
-    let mut out = Vec::new();
+    let mut out = PdfPageOps::default();
     let mut visited_xobjects = HashSet::new();
 
     walk_stream(
@@ -190,7 +296,7 @@ fn extract_page_text_ops(
         &mut out,
     );
 
-    out
+    Some(out)
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -202,7 +308,7 @@ fn walk_stream(
     initial_state: GState,
     xobject_path: &[u32],
     visited_xobjects: &mut HashSet<ObjectId>,
-    out: &mut Vec<PdfTextOpInfo>,
+    out: &mut PdfPageOps,
 ) {
     let Ok(decoded) = LopdfContent::decode(raw_stream) else {
         return;
@@ -214,6 +320,7 @@ fn walk_stream(
     let mut tm = Affine::IDENTITY;
     let mut tlm = Affine::IDENTITY;
     let mut draw_op_index: usize = 0;
+    let mut path_bbox: Option<Rect> = None;
 
     for op in &decoded.operations {
         match op.operator.as_str() {
@@ -278,6 +385,65 @@ fn walk_stream(
                 tlm *= Affine::translate((0.0, -state.leading));
                 tm = tlm;
             }
+            "m" | "l" => {
+                if op.operands.len() >= 2
+                    && let (Some(x), Some(y)) = (as_f64(&op.operands[0]), as_f64(&op.operands[1]))
+                {
+                    extend_path_bbox(&mut path_bbox, state.ctm * Point::new(x, y), active_box);
+                }
+            }
+            "c" => {
+                if op.operands.len() >= 6 {
+                    for pair in [(0, 1), (2, 3), (4, 5)] {
+                        if let (Some(x), Some(y)) =
+                            (as_f64(&op.operands[pair.0]), as_f64(&op.operands[pair.1]))
+                        {
+                            extend_path_bbox(
+                                &mut path_bbox,
+                                state.ctm * Point::new(x, y),
+                                active_box,
+                            );
+                        }
+                    }
+                }
+            }
+            "v" | "y" => {
+                if op.operands.len() >= 4 {
+                    for pair in [(0, 1), (2, 3)] {
+                        if let (Some(x), Some(y)) =
+                            (as_f64(&op.operands[pair.0]), as_f64(&op.operands[pair.1]))
+                        {
+                            extend_path_bbox(
+                                &mut path_bbox,
+                                state.ctm * Point::new(x, y),
+                                active_box,
+                            );
+                        }
+                    }
+                }
+            }
+            "re" => {
+                if op.operands.len() >= 4
+                    && let (Some(x), Some(y), Some(w), Some(h)) = (
+                        as_f64(&op.operands[0]),
+                        as_f64(&op.operands[1]),
+                        as_f64(&op.operands[2]),
+                        as_f64(&op.operands[3]),
+                    )
+                {
+                    for pt in [
+                        Point::new(x, y),
+                        Point::new(x + w, y),
+                        Point::new(x, y + h),
+                        Point::new(x + w, y + h),
+                    ] {
+                        extend_path_bbox(&mut path_bbox, state.ctm * pt, active_box);
+                    }
+                }
+            }
+            "n" => {
+                path_bbox = None;
+            }
             "'" | "\"" => {
                 let op_idx = draw_op_index;
                 draw_op_index += 1;
@@ -290,7 +456,7 @@ fn walk_stream(
                         active_box,
                         op_idx,
                         xobject_path,
-                        out,
+                        &mut out.text_ops,
                     );
                 }
             }
@@ -304,52 +470,99 @@ fn walk_stream(
                         active_box,
                         op_idx,
                         xobject_path,
-                        out,
+                        &mut out.text_ops,
                     );
                 }
             }
             "Do" => {
+                let op_idx = draw_op_index;
                 draw_op_index += 1;
-                if let Some(name) = op.operands.first().and_then(|o| o.as_name().ok())
-                    && let Some((xobj_id, form_stream)) = resolve_form_xobject(doc, resources, name)
-                    && visited_xobjects.insert(xobj_id)
-                {
-                    let form_matrix = form_stream
-                        .dict
-                        .get(b"Matrix")
-                        .ok()
-                        .and_then(|o| o.as_array().ok())
-                        .and_then(|arr| parse_matrix(arr))
-                        .unwrap_or(Affine::IDENTITY);
-                    let mut child_state = state.clone();
-                    child_state.ctm *= form_matrix;
+                if let Some(name) = op.operands.first().and_then(|o| o.as_name().ok()) {
+                    if let Some((xobj_id, form_stream)) = resolve_form_xobject(doc, resources, name)
+                    {
+                        if visited_xobjects.insert(xobj_id) {
+                            let form_matrix = form_stream
+                                .dict
+                                .get(b"Matrix")
+                                .ok()
+                                .and_then(|o| o.as_array().ok())
+                                .and_then(|arr| parse_matrix(arr))
+                                .unwrap_or(Affine::IDENTITY);
+                            let mut child_state = state.clone();
+                            child_state.ctm *= form_matrix;
 
-                    let form_res = resolve_dict_entry(doc, &form_stream.dict, b"Resources");
-                    let child_res = form_res.as_ref().or(resources);
-                    let mut child_path = xobject_path.to_vec();
-                    child_path.push(xobj_id.0);
+                            let form_res = resolve_dict_entry(doc, &form_stream.dict, b"Resources");
+                            let child_res = form_res.as_ref().or(resources);
+                            let mut child_path = xobject_path.to_vec();
+                            child_path.push(xobj_id.0);
 
-                    if let Ok(form_bytes) = form_stream.decompressed_content() {
-                        walk_stream(
-                            doc,
-                            &form_bytes,
-                            child_res,
-                            active_box,
-                            child_state,
-                            &child_path,
-                            visited_xobjects,
-                            out,
-                        );
+                            if let Ok(form_bytes) = form_stream.decompressed_content() {
+                                walk_stream(
+                                    doc,
+                                    &form_bytes,
+                                    child_res,
+                                    active_box,
+                                    child_state,
+                                    &child_path,
+                                    visited_xobjects,
+                                    out,
+                                );
+                            }
+                            visited_xobjects.remove(&xobj_id);
+                        }
+                    } else {
+                        // Image XObject (maps PDF unit square [0, 1] x [0, 1] through CTM).
+                        let mut img_bbox: Option<Rect> = None;
+                        for pt in [
+                            Point::new(0.0, 0.0),
+                            Point::new(1.0, 0.0),
+                            Point::new(0.0, 1.0),
+                            Point::new(1.0, 1.0),
+                        ] {
+                            extend_path_bbox(&mut img_bbox, state.ctm * pt, active_box);
+                        }
+                        if let Some(bounds) = img_bbox {
+                            out.image_ops.push(PdfGeomOpInfo {
+                                origin: StreamOrigin {
+                                    content_stream_index: 0,
+                                    op_range: op_idx..(op_idx + 1),
+                                    xobject_path: xobject_path.to_vec(),
+                                },
+                                bounds,
+                            });
+                        }
                     }
-                    visited_xobjects.remove(&xobj_id);
                 }
             }
             op_name if is_path_painting_operator(op_name) => {
+                let op_idx = draw_op_index;
                 draw_op_index += 1;
+                if let Some(bounds) = path_bbox.take() {
+                    out.vector_ops.push(PdfGeomOpInfo {
+                        origin: StreamOrigin {
+                            content_stream_index: 0,
+                            op_range: op_idx..(op_idx + 1),
+                            xobject_path: xobject_path.to_vec(),
+                        },
+                        bounds,
+                    });
+                }
             }
             _ => {}
         }
     }
+}
+
+fn extend_path_bbox(bbox: &mut Option<Rect>, pdf_pt: Point, active_box: Rect) {
+    let page_pt = Point::new(pdf_pt.x - active_box.x0, active_box.y1 - pdf_pt.y);
+    if !page_pt.x.is_finite() || !page_pt.y.is_finite() {
+        return;
+    }
+    let pt_rect = Rect::new(page_pt.x, page_pt.y, page_pt.x, page_pt.y);
+    *bbox = Some(match *bbox {
+        Some(acc) => acc.union(pt_rect),
+        None => pt_rect,
+    });
 }
 
 fn record_text_op(
@@ -546,11 +759,7 @@ pub(crate) fn parse_base_font_name(raw: &str) -> (String, bool, bool) {
         || lower.ends_with("boldit");
 
     // Extract base stem before `-` or `,`.
-    let stem = stripped
-        .split(['-', ','])
-        .next()
-        .unwrap_or(stripped)
-        .trim();
+    let stem = stripped.split(['-', ',']).next().unwrap_or(stripped).trim();
     let stem_lower = stem.to_ascii_lowercase();
 
     let family = if stem_lower.starts_with("helvetica") || stem_lower == "helv" {
