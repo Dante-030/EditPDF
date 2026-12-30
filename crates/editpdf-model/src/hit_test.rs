@@ -110,8 +110,8 @@ fn evaluate_node_hit(
                 return None;
             }
             let bounds = tb.transform.transform_rect_bbox(tb.bounds);
-            // Small vertical/horizontal padding (1.5 pt) makes thin lines easier to click.
-            let padded = bounds.inflate(1.5, 1.5);
+            // Small padding makes thin/small table lines reliably clickable over cell fills.
+            let padded = bounds.inflate(2.0, 2.5);
             if !padded.contains(page_pt) {
                 return None;
             }
@@ -177,7 +177,9 @@ fn evaluate_node_hit(
                 if let Some(c) = evaluate_node_hit(child, page_bounds, local_pt, idx) {
                     let is_better = match child_best_tier {
                         None => true,
-                        Some(prev_t) => c.tier > prev_t || (c.tier == prev_t && c.area < child_best_area),
+                        Some(prev_t) => {
+                            c.tier > prev_t || (c.tier == prev_t && c.area < child_best_area)
+                        }
                     };
                     if is_better {
                         child_best_tier = Some(c.tier);
@@ -333,7 +335,8 @@ fn point_near_path_stroke(path: &BezPath, pt: Point, radius: f64) -> bool {
                 has_current = true;
             }
             PathEl::ClosePath => {
-                if has_current && dist_sq_point_to_segment(pt, current, subpath_start) <= radius_sq {
+                if has_current && dist_sq_point_to_segment(pt, current, subpath_start) <= radius_sq
+                {
                     return true;
                 }
                 current = subpath_start;
@@ -365,9 +368,9 @@ mod tests {
     use kurbo::Affine;
 
     use super::*;
+    use crate::ImageResourceId;
     use crate::scene::{Color, GroupNode, ImageNode, Paragraph, ReflowMode, TextRun, TextStyle};
     use crate::vector::{AnchorPoint, EditableSubpath, StrokeStyle};
-    use crate::ImageResourceId;
 
     const A4: Rect = Rect::new(0.0, 0.0, 595.0, 842.0);
 
@@ -565,7 +568,12 @@ mod tests {
     fn invisible_transparent_vector_path_must_never_hit() {
         let nodes = vec![
             // Alpha = 0 fill, no stroke
-            rect_vector(1, Rect::new(20.0, 20.0, 400.0, 400.0), Some(Color::TRANSPARENT), None),
+            rect_vector(
+                1,
+                Rect::new(20.0, 20.0, 400.0, 400.0),
+                Some(Color::TRANSPARENT),
+                None,
+            ),
             // Alpha = 0 fill AND alpha = 0 stroke
             rect_vector(
                 2,
@@ -574,7 +582,12 @@ mod tests {
                 Some((Color::TRANSPARENT, 3.0)),
             ),
             // Zero-width stroke, no fill
-            rect_vector(3, Rect::new(20.0, 20.0, 400.0, 400.0), None, Some((Color::BLACK, 0.0))),
+            rect_vector(
+                3,
+                Rect::new(20.0, 20.0, 400.0, 400.0),
+                None,
+                Some((Color::BLACK, 0.0)),
+            ),
         ];
 
         assert_eq!(
@@ -587,7 +600,12 @@ mod tests {
     #[test]
     fn invisible_or_whitespace_only_text_block_must_never_hit() {
         let nodes = vec![
-            text_node(1, Rect::new(50.0, 50.0, 250.0, 80.0), "   \t  ", Color::BLACK),
+            text_node(
+                1,
+                Rect::new(50.0, 50.0, 250.0, 80.0),
+                "   \t  ",
+                Color::BLACK,
+            ),
             text_node(
                 2,
                 Rect::new(50.0, 50.0, 250.0, 80.0),

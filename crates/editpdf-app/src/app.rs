@@ -17,9 +17,10 @@ use editpdf_model::{
     InsertPageCommand, InsertTableColumnCommand, InsertTableRowCommand, MoveNodeCommand, NodeId,
     Page, PageId, PageState, Paint, Paragraph, ReflowMode, ReorderNodeZOrderCommand,
     ReorderPageCommand, ReplaceImageCommand, ReplaceTextBatchCommand, ResizeNodeCommand,
-    ResizeTableColumnCommand, ResizeTableRowCommand, RotatePageCommand, SceneNode, StrokeStyle,
-    StyleTableCellCommand, StyleTextCommand, StyleVectorCommand, TableCell, TableNode, TextAlign,
-    TextBlockNode, TextRun, TextStyle, VectorPathNode, hit_test_page, is_text_block_visible,
+    ResizeTableColumnCommand, ResizeTableRowCommand, ResizeTextBlockCommand, RotatePageCommand,
+    SceneNode, StrokeStyle, StyleTableCellCommand, StyleTextCommand, StyleVectorCommand, TableCell,
+    TableNode, TextAlign, TextBlockNode, TextRun, TextStyle, VectorPathNode, hit_test_page,
+    is_text_block_visible,
 };
 use editpdf_render::{AsyncRenderWorker, RenderRequest, RenderedTile, TileKey, render_live_layer};
 use editpdf_text::{SearchMatch, build_replace_all, find_in_document, replace_match_in_paragraphs};
@@ -136,6 +137,24 @@ struct DragState {
     origin_bounds: Rect,
 }
 
+/// Which horizontal edge of a [`TextBlockNode`] is being dragged to resize its width.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum TextResizeEdge {
+    Left,
+    Right,
+}
+
+/// Active drag-to-resize-width state for a selected [`TextBlockNode`].
+#[derive(Debug, Clone, Copy)]
+struct TextBoxResizeDrag {
+    page_id: PageId,
+    node_id: NodeId,
+    edge: TextResizeEdge,
+    start_pointer_x: f32,
+    current_pointer_x: f32,
+    origin_bounds: Rect,
+}
+
 /// Cache key identifying the rendered Layer 2 live overlay texture.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 struct LiveOverlayKey {
@@ -220,6 +239,11 @@ struct TextEditSession {
 enum InspectorAction {
     SelectNode(NodeId),
     StartEditText(PageId, NodeId),
+    ResizeTextBoxWidth {
+        page_id: PageId,
+        node_id: NodeId,
+        new_width: f64,
+    },
     StartEditTableCell(PageId, NodeId, usize, usize),
     ApplyScale {
         scale_x: f64,
@@ -312,7 +336,10 @@ pub struct EditPdfApp {
     pending_save_path: Option<PathBuf>,
     scale_x_input: f64,
     scale_y_input: f64,
+    text_width_input: f64,
+    text_width_input_node: Option<NodeId>,
     drag_state: Option<DragState>,
+    text_resize_drag: Option<TextBoxResizeDrag>,
     editing_text: Option<TextEditSession>,
 
     selected_table_cell: Option<(usize, usize)>,
@@ -372,7 +399,10 @@ impl Default for EditPdfApp {
             pending_save_path: None,
             scale_x_input: 1.0,
             scale_y_input: 1.0,
+            text_width_input: 200.0,
+            text_width_input_node: None,
             drag_state: None,
+            text_resize_drag: None,
             editing_text: None,
             selected_table_cell: None,
             table_divider_drag: None,
@@ -493,6 +523,7 @@ impl EditPdfApp {
         self.rendered_live_overlay_key = None;
         self.live_overlay_version = self.live_overlay_version.wrapping_add(1);
         self.drag_state = None;
+        self.text_resize_drag = None;
         self.editing_text = None;
         self.selected_table_cell = None;
         self.table_divider_drag = None;
@@ -558,6 +589,7 @@ impl EditPdfApp {
     fn clear_sub_selection(&mut self) {
         self.selected_table_cell = None;
         self.table_divider_drag = None;
+        self.text_resize_drag = None;
         self.bezier_edit_mode = false;
         self.selected_bezier_point = None;
         self.bezier_drag_state = None;
@@ -1414,25 +1446,21 @@ impl EditPdfApp {
             .and_then(|d| d.page(page_id))
             .and_then(|p| p.node(node_id))
             .and_then(|n| match n {
-                SceneNode::Table(tbl) => tbl
-                    .cells
-                    .get(row)
-                    .and_then(|r| r.get(col))
-                    .map(|cell| {
-                        let first_para = cell.content.paragraphs.first();
-                        let style = first_para
-                            .and_then(|p| p.runs.first())
-                            .map(|r| r.style.clone())
-                            .unwrap_or_default();
-                        let alignment = first_para.map_or(TextAlign::Left, |p| p.alignment);
-                        let line_height = first_para.map_or(1.2_f32, |p| p.line_height.max(0.8));
-                        (
-                            text_block_plain_text(&cell.content),
-                            style,
-                            alignment,
-                            line_height,
-                        )
-                    }),
+                SceneNode::Table(tbl) => tbl.cells.get(row).and_then(|r| r.get(col)).map(|cell| {
+                    let first_para = cell.content.paragraphs.first();
+                    let style = first_para
+                        .and_then(|p| p.runs.first())
+                        .map(|r| r.style.clone())
+                        .unwrap_or_default();
+                    let alignment = first_para.map_or(TextAlign::Left, |p| p.alignment);
+                    let line_height = first_para.map_or(1.2_f32, |p| p.line_height.max(0.8));
+                    (
+                        text_block_plain_text(&cell.content),
+                        style,
+                        alignment,
+                        line_height,
+                    )
+                }),
                 _ => None,
             })
         else {
@@ -2141,6 +2169,7 @@ impl EditPdfApp {
         self.selected_node = None;
         self.clear_sub_selection();
         self.drag_state = None;
+        self.text_resize_drag = None;
         self.editing_text = None;
         self.invalidate_live_overlay();
         self.request_active_page_render();
@@ -3094,7 +3123,9 @@ impl EditPdfApp {
                                 egui::Button::new("Evidenzia testi")
                                     .selected(self.highlight_text_blocks),
                             )
-                            .on_hover_text("Mostra contorni discreti sui blocchi di testo cliccabili")
+                            .on_hover_text(
+                                "Mostra contorni discreti sui blocchi di testo cliccabili",
+                            )
                             .clicked()
                         {
                             self.highlight_text_blocks = !self.highlight_text_blocks;
@@ -3299,8 +3330,9 @@ impl EditPdfApp {
                 if let Some(lh) = line_height {
                     session.line_height = lh;
                 }
-                self.status_message =
-                    String::from("Formattazione aggiornata (premi Conferma o Ctrl+Invio per applicare)");
+                self.status_message = String::from(
+                    "Formattazione aggiornata (premi Conferma o Ctrl+Invio per applicare)",
+                );
             } else {
                 self.execute_command(
                     Box::new(
@@ -3675,7 +3707,7 @@ impl EditPdfApp {
                         }
                     });
 
-                    if matches!(node, SceneNode::TextBlock(_))
+                    if let SceneNode::TextBlock(_) = node
                         && let Some(page) = active_page
                     {
                         ui.add_space(6.0);
@@ -3684,6 +3716,31 @@ impl EditPdfApp {
                         ui.add_space(4.0);
                         if ui.button("Modifica testo").clicked() {
                             action = Some(InspectorAction::StartEditText(page.id, node.id()));
+                        }
+                        if let Some(bounds) = node.bounds() {
+                            if self.text_width_input_node != Some(node.id()) {
+                                self.text_width_input = bounds.width().max(24.0);
+                                self.text_width_input_node = Some(node.id());
+                            }
+                            ui.add_space(4.0);
+                            ui.horizontal(|ui| {
+                                ui.label("Larghezza");
+                                let drag_resp = ui.add(
+                                    egui::DragValue::new(&mut self.text_width_input)
+                                        .speed(1.0)
+                                        .range(24.0..=2000.0)
+                                        .suffix(" pt"),
+                                );
+                                let enter_pressed = drag_resp.lost_focus()
+                                    && ui.input(|i| i.key_pressed(egui::Key::Enter));
+                                if ui.button("Applica").clicked() || enter_pressed {
+                                    action = Some(InspectorAction::ResizeTextBoxWidth {
+                                        page_id: page.id,
+                                        node_id: node.id(),
+                                        new_width: self.text_width_input.max(24.0),
+                                    });
+                                }
+                            });
                         }
                     }
 
@@ -4061,6 +4118,35 @@ impl EditPdfApp {
             InspectorAction::StartEditText(page_id, node_id) => {
                 self.begin_text_edit(page_id, node_id);
             }
+            InspectorAction::ResizeTextBoxWidth {
+                page_id,
+                node_id,
+                new_width,
+            } => {
+                let new_bounds = self
+                    .document
+                    .as_ref()
+                    .and_then(|d| d.page(page_id))
+                    .and_then(|p| p.node(node_id))
+                    .and_then(|n| match n {
+                        SceneNode::TextBlock(tb) => {
+                            let cur = n.bounds()?;
+                            let w = new_width.max(24.0);
+                            let h = estimate_wrapped_text_height(tb, w).max(cur.height());
+                            Some(Rect::new(cur.x0, cur.y0, cur.x0 + w, cur.y0 + h))
+                        }
+                        _ => None,
+                    });
+                if let Some(bounds) = new_bounds {
+                    self.text_width_input = bounds.width();
+                    self.text_width_input_node = Some(node_id);
+                    self.execute_command(
+                        Box::new(ResizeTextBlockCommand::new(page_id, node_id, bounds)),
+                        false,
+                        Some("Larghezza casella di testo aggiornata"),
+                    );
+                }
+            }
             InspectorAction::StartEditTableCell(page_id, node_id, row, col) => {
                 self.begin_table_cell_edit(page_id, node_id, row, col);
             }
@@ -4226,6 +4312,7 @@ impl EditPdfApp {
         let mut new_selected_bezier_point: Option<Option<(usize, usize)>> = None;
         let mut pending_toggle_bezier = false;
         let mut pending_move: Option<(PageId, NodeId, f64, f64)> = None;
+        let mut pending_text_resize: Option<(PageId, NodeId, Rect)> = None;
         let mut pending_col_resize: Option<(PageId, NodeId, usize, f64)> = None;
         let mut pending_row_resize: Option<(PageId, NodeId, usize, f64)> = None;
         let mut pending_bezier_edit: Option<(PageId, NodeId, usize, usize, AnchorPoint)> = None;
@@ -4304,7 +4391,11 @@ impl EditPdfApp {
                 .and_then(|d| d.pages.get(page_index))
                 .map(|p| {
                     let active = p.crop_box.unwrap_or(p.media_box);
-                    (p.id, Rect::new(0.0, 0.0, active.width(), active.height()), p.rotation)
+                    (
+                        p.id,
+                        Rect::new(0.0, 0.0, active.width(), active.height()),
+                        p.rotation,
+                    )
                 })
             else {
                 return;
@@ -4316,6 +4407,7 @@ impl EditPdfApp {
                 tile_y: 0,
             };
             let show_live_overlay = self.drag_state.is_some()
+                || self.text_resize_drag.is_some()
                 || self.bezier_drag_state.is_some()
                 || self.table_divider_drag.is_some()
                 || self.pending_pages.contains(&active_tile_key);
@@ -4512,11 +4604,56 @@ impl EditPdfApp {
                             }
                         }
 
+                        // Selected TextBlockNode horizontal width resize handles (left & right edges).
+                        if self.editing_text.is_none()
+                            && let Some(selected_id) = self.selected_node
+                            && let Some(node @ SceneNode::TextBlock(_)) = page.node(selected_id)
+                            && let Some(bounds) = node.bounds()
+                        {
+                            let sr = page_rect_to_screen(bounds, media_box, page_rect);
+                            let handle_h = sr.height().clamp(10.0, 18.0);
+                            let handle_size = egui::vec2(6.0, handle_h);
+                            let handle_stroke =
+                                egui::Stroke::new(1.5, egui::Color32::from_rgb(37, 99, 235));
+                            for hx in [sr.left(), sr.right()] {
+                                let hr = egui::Rect::from_center_size(
+                                    egui::pos2(hx, sr.center().y),
+                                    handle_size,
+                                );
+                                painter.rect_filled(hr, 2.0, egui::Color32::WHITE);
+                                painter.rect_stroke(
+                                    hr,
+                                    2.0,
+                                    handle_stroke,
+                                    egui::StrokeKind::Inside,
+                                );
+                            }
+                            if let Some(hover_pos) = response.hover_pos()
+                                && hit_test_text_box_resize_handle(
+                                    bounds, hover_pos, media_box, page_rect,
+                                )
+                                .is_some()
+                            {
+                                ctx.set_cursor_icon(egui::CursorIcon::ResizeHorizontal);
+                            }
+                        }
+
                         // Hover outline & cursor icon affordance over editable nodes (geometry-aware).
                         if self.editing_text.is_none()
                             && !self.inspector_mode
                             && let Some(hover_pos) = response.hover_pos()
                             && page_rect.contains(hover_pos)
+                            && !(self.selected_node.is_some_and(|sid| {
+                                page.node(sid)
+                                    .filter(|n| matches!(n, SceneNode::TextBlock(_)))
+                                    .and_then(SceneNode::bounds)
+                                    .is_some_and(|b| {
+                                        hit_test_text_box_resize_handle(
+                                            b, hover_pos, media_box, page_rect,
+                                        )
+                                        .is_some()
+                                    })
+                            }))
                             && let Some(hovered_id) = hit_test_page(
                                 page,
                                 screen_point_to_page(hover_pos, media_box, page_rect),
@@ -4830,8 +4967,7 @@ impl EditPdfApp {
                             if !handled {
                                 let page_pt =
                                     screen_point_to_page(pointer_pos, media_box, page_rect);
-                                let hit =
-                                    hit_test_page(page, page_pt).and_then(|id| page.node(id));
+                                let hit = hit_test_page(page, page_pt).and_then(|id| page.node(id));
                                 if let Some(node) = hit {
                                     new_selected_node = Some(Some(node.id()));
                                     if let SceneNode::Table(tbl) = node {
@@ -4848,10 +4984,12 @@ impl EditPdfApp {
                             }
                         }
 
-                        // Drag-started: prioritize Bézier handle -> table divider -> move node.
+                        // Drag-started: prioritize Bézier handle -> text width handle -> table divider -> move node.
                         if self.editing_text.is_none()
                             && response.drag_started()
-                            && let Some(start_pos) = response.interact_pointer_pos()
+                            && let Some(start_pos) = ctx
+                                .input(|i| i.pointer.press_origin())
+                                .or_else(|| response.interact_pointer_pos())
                         {
                             if page_is_pristine {
                                 pending_extract_page = Some(page_index);
@@ -4887,6 +5025,28 @@ impl EditPdfApp {
 
                             if !started_sub_drag
                                 && let Some(selected_id) = self.selected_node
+                                && let Some(node @ SceneNode::TextBlock(_)) = page.node(selected_id)
+                                && let Some(origin_bounds) = node.bounds()
+                                && let Some(edge) = hit_test_text_box_resize_handle(
+                                    origin_bounds,
+                                    start_pos,
+                                    media_box,
+                                    page_rect,
+                                )
+                            {
+                                self.text_resize_drag = Some(TextBoxResizeDrag {
+                                    page_id,
+                                    node_id: selected_id,
+                                    edge,
+                                    start_pointer_x: start_pos.x,
+                                    current_pointer_x: start_pos.x,
+                                    origin_bounds,
+                                });
+                                started_sub_drag = true;
+                            }
+
+                            if !started_sub_drag
+                                && let Some(selected_id) = self.selected_node
                                 && let Some(SceneNode::Table(tbl)) = page.node(selected_id)
                                 && let Some(div_drag) = hit_test_table_divider(
                                     page_id, tbl, start_pos, media_box, page_rect,
@@ -4897,8 +5057,7 @@ impl EditPdfApp {
                             }
 
                             if !started_sub_drag {
-                                let page_pt =
-                                    screen_point_to_page(start_pos, media_box, page_rect);
+                                let page_pt = screen_point_to_page(start_pos, media_box, page_rect);
                                 let hit_node = hit_test_page(page, page_pt).and_then(|id| {
                                     let node = page.node(id)?;
                                     let bounds = node.bounds()?;
@@ -4974,6 +5133,46 @@ impl EditPdfApp {
                                         }
                                     }
                                 }
+                            } else if let Some(resize_drag) = self.text_resize_drag.as_mut() {
+                                if let Some(pos) = response.interact_pointer_pos() {
+                                    resize_drag.current_pointer_x = pos.x;
+                                }
+                                let pts_per_px = f64::from(100.0 / self.zoom_percent.max(1.0));
+                                let dx_pt = f64::from(
+                                    resize_drag.current_pointer_x - resize_drag.start_pointer_x,
+                                ) * pts_per_px;
+                                let orig = resize_drag.origin_bounds;
+                                let (new_x0, new_x1) = match resize_drag.edge {
+                                    TextResizeEdge::Right => {
+                                        (orig.x0, (orig.x1 + dx_pt).max(orig.x0 + 24.0))
+                                    }
+                                    TextResizeEdge::Left => {
+                                        ((orig.x0 + dx_pt).min(orig.x1 - 24.0), orig.x1)
+                                    }
+                                };
+                                let preview_page = Rect::new(new_x0, orig.y0, new_x1, orig.y1);
+                                let preview_rect =
+                                    page_rect_to_screen(preview_page, media_box, page_rect);
+                                painter.rect_filled(
+                                    preview_rect,
+                                    0.0,
+                                    egui::Color32::from_rgba_unmultiplied(37, 99, 235, 28),
+                                );
+                                draw_dashed_rect(
+                                    painter,
+                                    preview_rect,
+                                    egui::Stroke::new(2.0, egui::Color32::from_rgb(37, 99, 235)),
+                                    6.0,
+                                    4.0,
+                                );
+                                painter.text(
+                                    egui::pos2(preview_rect.center().x, preview_rect.top() - 10.0),
+                                    egui::Align2::CENTER_BOTTOM,
+                                    format!("{:.0} pt", new_x1 - new_x0),
+                                    egui::FontId::proportional(11.0),
+                                    egui::Color32::from_rgb(37, 99, 235),
+                                );
+                                ctx.set_cursor_icon(egui::CursorIcon::ResizeHorizontal);
                             } else if let Some(drag) = self.drag_state.as_mut() {
                                 if let Some(pos) = response.interact_pointer_pos() {
                                     drag.current_pointer = pos;
@@ -5073,6 +5272,46 @@ impl EditPdfApp {
                                         }
                                     }
                                 }
+                            } else if let Some(resize_drag) = self.text_resize_drag.take() {
+                                let end_x = response
+                                    .interact_pointer_pos()
+                                    .map_or(resize_drag.current_pointer_x, |p| p.x);
+                                let pts_per_px = f64::from(100.0 / self.zoom_percent.max(1.0));
+                                let dx_pt =
+                                    f64::from(end_x - resize_drag.start_pointer_x) * pts_per_px;
+                                if dx_pt.abs() > 0.5 {
+                                    let orig = resize_drag.origin_bounds;
+                                    let (new_x0, new_x1) = match resize_drag.edge {
+                                        TextResizeEdge::Right => {
+                                            (orig.x0, (orig.x1 + dx_pt).max(orig.x0 + 24.0))
+                                        }
+                                        TextResizeEdge::Left => {
+                                            ((orig.x0 + dx_pt).min(orig.x1 - 24.0), orig.x1)
+                                        }
+                                    };
+                                    let new_w = (new_x1 - new_x0).max(24.0);
+                                    let new_h = page
+                                        .node(resize_drag.node_id)
+                                        .and_then(|n| match n {
+                                            SceneNode::TextBlock(tb) => {
+                                                Some(estimate_wrapped_text_height(tb, new_w))
+                                            }
+                                            _ => None,
+                                        })
+                                        .unwrap_or(orig.height())
+                                        .max(orig.height().min(16.0));
+                                    let new_bounds = Rect::new(
+                                        new_x0,
+                                        orig.y0,
+                                        new_x1,
+                                        orig.y0 + new_h.max(orig.height()),
+                                    );
+                                    pending_text_resize = Some((
+                                        resize_drag.page_id,
+                                        resize_drag.node_id,
+                                        new_bounds,
+                                    ));
+                                }
                             } else if let Some(drag) = self.drag_state.take() {
                                 let end_pos = response
                                     .interact_pointer_pos()
@@ -5126,6 +5365,15 @@ impl EditPdfApp {
                 Box::new(MoveNodeCommand::new(page_id, node_id, dx, dy)),
                 false,
                 Some("Oggetto spostato"),
+            );
+        }
+        if let Some((page_id, node_id, new_bounds)) = pending_text_resize {
+            self.text_width_input = new_bounds.width();
+            self.text_width_input_node = Some(node_id);
+            self.execute_command(
+                Box::new(ResizeTextBlockCommand::new(page_id, node_id, new_bounds)),
+                false,
+                Some("Larghezza casella di testo aggiornata"),
             );
         }
         if let Some((page_id, node_id, col_index, new_width)) = pending_col_resize {
@@ -5839,4 +6087,74 @@ fn render_node_extra_details(ui: &mut egui::Ui, node: &SceneNode, doc: &Document
             ui.label(format!("Opacità: {:.0}%", grp.opacity * 100.0));
         }
     }
+}
+
+fn hit_test_text_box_resize_handle(
+    bounds: Rect,
+    pointer_pos: egui::Pos2,
+    media_box: Rect,
+    screen_page_rect: egui::Rect,
+) -> Option<TextResizeEdge> {
+    let sr = page_rect_to_screen(bounds, media_box, screen_page_rect);
+    let edge_tol = 8.5_f32;
+    let y_pad = 6.0_f32;
+    if pointer_pos.y < sr.top() - y_pad || pointer_pos.y > sr.bottom() + y_pad {
+        return None;
+    }
+    let dist_right = (pointer_pos.x - sr.right()).abs();
+    let dist_left = (pointer_pos.x - sr.left()).abs();
+    if dist_right <= edge_tol && dist_right <= dist_left {
+        Some(TextResizeEdge::Right)
+    } else if dist_left <= edge_tol {
+        Some(TextResizeEdge::Left)
+    } else {
+        None
+    }
+}
+
+/// Estimates the vertical height (in PDF points) required to render `tb` wrapped to `max_width`.
+fn estimate_wrapped_text_height(tb: &TextBlockNode, max_width: f64) -> f64 {
+    let limit = max_width.max(12.0);
+    let mut total_h = 0.0_f64;
+
+    for para in &tb.paragraphs {
+        total_h += f64::from(para.space_before.max(0.0));
+        let line_mult = f64::from(para.line_height.max(1.0));
+        let default_fs = para
+            .runs
+            .first()
+            .map_or(12.0_f64, |r| f64::from(r.style.font_size.max(4.0)));
+
+        let full_text: String = para.runs.iter().map(|r| r.text.as_str()).collect();
+        let max_fs = para
+            .runs
+            .iter()
+            .map(|r| f64::from(r.style.font_size.max(4.0)))
+            .fold(default_fs, f64::max);
+        let avg_char_w = max_fs * 0.54;
+        let line_step = max_fs * line_mult;
+
+        for logical_line in full_text.split('\n') {
+            if logical_line.is_empty() {
+                total_h += line_step;
+                continue;
+            }
+            let mut cur_w = 0.0_f64;
+            let mut line_count = 1usize;
+            for word in logical_line.split_whitespace() {
+                let word_w = (word.chars().count() as f64) * avg_char_w;
+                let space_w = if cur_w > 0.0 { avg_char_w * 0.55 } else { 0.0 };
+                if cur_w > 0.0 && cur_w + space_w + word_w > limit {
+                    line_count += 1;
+                    cur_w = word_w;
+                } else {
+                    cur_w += space_w + word_w;
+                }
+            }
+            total_h += (line_count as f64) * line_step;
+        }
+        total_h += f64::from(para.space_after.max(0.0));
+    }
+
+    total_h.max(16.0)
 }

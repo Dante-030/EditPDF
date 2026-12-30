@@ -189,7 +189,7 @@ impl EditCommand for MoveNodeCommand {
                 })?;
             let prev_dirty = node.is_dirty();
             let orig_text_rect = if !prev_dirty
-                && matches!(node, SceneNode::TextBlock(_))
+                && matches!(node, SceneNode::TextBlock(_) | SceneNode::Table(_))
                 && node.origin().is_some()
             {
                 node.bounds()
@@ -289,7 +289,9 @@ impl EditCommand for DeleteNodeCommand {
         let node = page.nodes.remove(idx);
         let origins = node.collect_origins();
         let origins_count = origins.len();
-        let orig_rect = if matches!(&node, SceneNode::TextBlock(_)) && node.origin().is_some() {
+        let orig_rect = if matches!(&node, SceneNode::TextBlock(_) | SceneNode::Table(_))
+            && node.origin().is_some()
+        {
             node.bounds()
         } else {
             None
@@ -670,8 +672,10 @@ pub struct ResizeNodeCommand {
     pub scale_y: f64,
     previous_transform: Option<Affine>,
     previous_table_bounds: Option<Rect>,
+    previous_reflow_mode: Option<ReflowMode>,
     previous_node_dirty: Option<bool>,
     previous_page_state: Option<PageState>,
+    added_redacted_rect: bool,
 }
 
 impl ResizeNodeCommand {
@@ -686,8 +690,10 @@ impl ResizeNodeCommand {
             scale_y,
             previous_transform: None,
             previous_table_bounds: None,
+            previous_reflow_mode: None,
             previous_node_dirty: None,
             previous_page_state: None,
+            added_redacted_rect: false,
         }
     }
 }
@@ -709,54 +715,78 @@ impl EditCommand for ResizeNodeCommand {
             .ok_or(ModelError::PageNotFound(self.page_id))?;
         let prev_page_state = page.state;
 
-        let node = page
-            .node_mut(self.node_id)
-            .ok_or(ModelError::NodeNotFound {
-                page_id: self.page_id,
-                node_id: self.node_id,
-            })?;
-        let prev_dirty = node.is_dirty();
-        let (ax, ay) = node.bounds().map_or((0.0, 0.0), |b| (b.x0, b.y0));
-        let scale_around = Affine::translate((ax, ay))
-            * Affine::scale_non_uniform(self.scale_x, self.scale_y)
-            * Affine::translate((-ax, -ay));
+        let (prev_dirty, orig_rect) = {
+            let node = page
+                .node_mut(self.node_id)
+                .ok_or(ModelError::NodeNotFound {
+                    page_id: self.page_id,
+                    node_id: self.node_id,
+                })?;
+            let prev_dirty = node.is_dirty();
+            let orig_text_rect = if !prev_dirty
+                && matches!(node, SceneNode::TextBlock(_) | SceneNode::Table(_))
+                && node.origin().is_some()
+            {
+                node.bounds()
+            } else {
+                None
+            };
+            let (ax, ay) = node.bounds().map_or((0.0, 0.0), |b| (b.x0, b.y0));
+            let scale_around = Affine::translate((ax, ay))
+                * Affine::scale_non_uniform(self.scale_x, self.scale_y)
+                * Affine::translate((-ax, -ay));
 
-        match node {
-            SceneNode::TextBlock(n) => {
-                self.previous_transform = Some(n.transform);
-                self.previous_table_bounds = None;
-                n.transform = scale_around * n.transform;
+            match node {
+                SceneNode::TextBlock(n) => {
+                    self.previous_transform = Some(n.transform);
+                    self.previous_table_bounds = None;
+                    self.previous_reflow_mode = Some(n.reflow_mode);
+                    n.transform = scale_around * n.transform;
+                    n.reflow_mode = ReflowMode::AutoWrap;
+                }
+                SceneNode::Image(n) => {
+                    self.previous_transform = Some(n.transform);
+                    self.previous_table_bounds = None;
+                    self.previous_reflow_mode = None;
+                    n.transform = scale_around * n.transform;
+                }
+                SceneNode::VectorPath(n) => {
+                    self.previous_transform = Some(n.transform);
+                    self.previous_table_bounds = None;
+                    self.previous_reflow_mode = None;
+                    n.transform = scale_around * n.transform;
+                }
+                SceneNode::Group(n) => {
+                    self.previous_transform = Some(n.transform);
+                    self.previous_table_bounds = None;
+                    self.previous_reflow_mode = None;
+                    n.transform = scale_around * n.transform;
+                }
+                SceneNode::Table(n) => {
+                    self.previous_transform = None;
+                    self.previous_table_bounds = Some(n.bounds);
+                    self.previous_reflow_mode = None;
+                    let new_x1 = ax + (n.bounds.x1 - ax) * self.scale_x;
+                    let new_y1 = ay + (n.bounds.y1 - ay) * self.scale_y;
+                    n.bounds = Rect::new(
+                        ax.min(new_x1),
+                        ay.min(new_y1),
+                        ax.max(new_x1),
+                        ay.max(new_y1),
+                    );
+                }
             }
-            SceneNode::Image(n) => {
-                self.previous_transform = Some(n.transform);
-                self.previous_table_bounds = None;
-                n.transform = scale_around * n.transform;
-            }
-            SceneNode::VectorPath(n) => {
-                self.previous_transform = Some(n.transform);
-                self.previous_table_bounds = None;
-                n.transform = scale_around * n.transform;
-            }
-            SceneNode::Group(n) => {
-                self.previous_transform = Some(n.transform);
-                self.previous_table_bounds = None;
-                n.transform = scale_around * n.transform;
-            }
-            SceneNode::Table(n) => {
-                self.previous_transform = None;
-                self.previous_table_bounds = Some(n.bounds);
-                let new_x1 = ax + (n.bounds.x1 - ax) * self.scale_x;
-                let new_y1 = ay + (n.bounds.y1 - ay) * self.scale_y;
-                n.bounds = Rect::new(
-                    ax.min(new_x1),
-                    ay.min(new_y1),
-                    ax.max(new_x1),
-                    ay.max(new_y1),
-                );
-            }
+
+            node.set_dirty(true);
+            (prev_dirty, orig_text_rect)
+        };
+
+        if let Some(rect) = orig_rect {
+            page.suppressed_text_rects.push(rect);
+            self.added_redacted_rect = true;
+        } else {
+            self.added_redacted_rect = false;
         }
-
-        node.set_dirty(true);
         page.mark_dirty();
 
         self.previous_node_dirty = Some(prev_dirty);
@@ -779,6 +809,9 @@ impl EditCommand for ResizeNodeCommand {
             SceneNode::TextBlock(n) => {
                 if let Some(prev) = self.previous_transform.take() {
                     n.transform = prev;
+                }
+                if let Some(prev_reflow) = self.previous_reflow_mode.take() {
+                    n.reflow_mode = prev_reflow;
                 }
             }
             SceneNode::Image(n) => {
@@ -806,6 +839,10 @@ impl EditCommand for ResizeNodeCommand {
         if let Some(prev_dirty) = self.previous_node_dirty.take() {
             node.set_dirty(prev_dirty);
         }
+        if self.added_redacted_rect {
+            page.suppressed_text_rects.pop();
+            self.added_redacted_rect = false;
+        }
         if let Some(prev_state) = self.previous_page_state.take() {
             page.state = prev_state;
         }
@@ -814,6 +851,148 @@ impl EditCommand for ResizeNodeCommand {
 
     fn description(&self) -> &str {
         "Resize node"
+    }
+}
+
+/// Resizes a [`TextBlockNode`]'s page-space layout box (`bounds`) and enables
+/// [`ReflowMode::AutoWrap`] so pre-existing or newly added text reflows to the new width
+/// without stretching font metrics.
+#[derive(Clone, Debug)]
+pub struct ResizeTextBlockCommand {
+    pub page_id: PageId,
+    pub node_id: NodeId,
+    pub new_bounds: Rect,
+    previous_bounds: Option<Rect>,
+    previous_transform: Option<Affine>,
+    previous_reflow_mode: Option<ReflowMode>,
+    previous_node_dirty: Option<bool>,
+    previous_page_state: Option<PageState>,
+    added_redacted_rect: bool,
+}
+
+impl ResizeTextBlockCommand {
+    /// Creates a new [`ResizeTextBlockCommand`] setting `node_id`'s page-space bounds to `new_bounds`.
+    #[must_use]
+    pub fn new(page_id: PageId, node_id: NodeId, new_bounds: Rect) -> Self {
+        Self {
+            page_id,
+            node_id,
+            new_bounds,
+            previous_bounds: None,
+            previous_transform: None,
+            previous_reflow_mode: None,
+            previous_node_dirty: None,
+            previous_page_state: None,
+            added_redacted_rect: false,
+        }
+    }
+}
+
+impl EditCommand for ResizeTextBlockCommand {
+    fn apply(&mut self, doc: &mut Document) -> Result<(), ModelError> {
+        let nb = self.new_bounds;
+        if !nb.x0.is_finite()
+            || !nb.y0.is_finite()
+            || !nb.x1.is_finite()
+            || !nb.y1.is_finite()
+            || nb.width() <= 0.0
+            || nb.height() <= 0.0
+        {
+            return Err(ModelError::CommandFailed(
+                "ResizeTextBlockCommand requires finite positive bounds".to_owned(),
+            ));
+        }
+
+        let page = doc
+            .page_mut(self.page_id)
+            .ok_or(ModelError::PageNotFound(self.page_id))?;
+        let prev_page_state = page.state;
+
+        let (prev_dirty, orig_rect) = {
+            let node = page
+                .node_mut(self.node_id)
+                .ok_or(ModelError::NodeNotFound {
+                    page_id: self.page_id,
+                    node_id: self.node_id,
+                })?;
+            let SceneNode::TextBlock(tb) = node else {
+                return Err(ModelError::CommandFailed(
+                    "ResizeTextBlockCommand requires a TextBlockNode".to_owned(),
+                ));
+            };
+
+            let prev_dirty = tb.dirty;
+            let has_origin = tb.origin.is_some() || !tb.extra_origins.is_empty();
+            let orig_text_rect = if !prev_dirty && has_origin {
+                Some(tb.transform.transform_rect_bbox(tb.bounds))
+            } else {
+                None
+            };
+
+            self.previous_bounds = Some(tb.bounds);
+            self.previous_transform = Some(tb.transform);
+            self.previous_reflow_mode = Some(tb.reflow_mode);
+
+            tb.bounds = nb;
+            tb.transform = Affine::IDENTITY;
+            tb.reflow_mode = ReflowMode::AutoWrap;
+            tb.dirty = true;
+            (prev_dirty, orig_text_rect)
+        };
+
+        if let Some(rect) = orig_rect {
+            page.suppressed_text_rects.push(rect);
+            self.added_redacted_rect = true;
+        } else {
+            self.added_redacted_rect = false;
+        }
+        page.mark_dirty();
+
+        self.previous_node_dirty = Some(prev_dirty);
+        self.previous_page_state = Some(prev_page_state);
+        Ok(())
+    }
+
+    fn revert(&mut self, doc: &mut Document) -> Result<(), ModelError> {
+        let page = doc
+            .page_mut(self.page_id)
+            .ok_or(ModelError::PageNotFound(self.page_id))?;
+        let node = page
+            .node_mut(self.node_id)
+            .ok_or(ModelError::NodeNotFound {
+                page_id: self.page_id,
+                node_id: self.node_id,
+            })?;
+        let SceneNode::TextBlock(tb) = node else {
+            return Err(ModelError::CommandFailed(
+                "ResizeTextBlockCommand requires a TextBlockNode".to_owned(),
+            ));
+        };
+
+        if let Some(prev_bounds) = self.previous_bounds.take() {
+            tb.bounds = prev_bounds;
+        }
+        if let Some(prev_transform) = self.previous_transform.take() {
+            tb.transform = prev_transform;
+        }
+        if let Some(prev_reflow) = self.previous_reflow_mode.take() {
+            tb.reflow_mode = prev_reflow;
+        }
+        if let Some(prev_dirty) = self.previous_node_dirty.take() {
+            tb.dirty = prev_dirty;
+        }
+        if self.added_redacted_rect {
+            page.suppressed_text_rects.pop();
+            self.added_redacted_rect = false;
+        }
+        if let Some(prev_state) = self.previous_page_state.take() {
+            page.state = prev_state;
+        }
+        Ok(())
+    }
+
+    fn description(&self) -> &str {
+        "Resize text box"
     }
 }
 

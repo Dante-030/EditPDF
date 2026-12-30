@@ -9,8 +9,9 @@ use editpdf_model::{
 use hayro_interpret::font::GlyphRun;
 use hayro_interpret::hayro_cmap::BfString;
 use hayro_interpret::hayro_syntax::Filter;
+use hayro_interpret::hayro_syntax::object::Name as HayroName;
 use hayro_interpret::{
-    BlendMode, CacheKey, ClipPath, Device, DrawMode, DrawProps, Image, ImageDrawProps,
+    BlendMode, CacheKey, ClipPath, Device, DrawMode, DrawProps, Image, ImageData, ImageDrawProps,
     Paint as HayroPaint, SoftMask, StrokeProps,
 };
 use kurbo::{Affine, BezPath, Cap, Join, PathEl, Point, Rect, Shape};
@@ -147,7 +148,9 @@ impl<'a> Device<'a> for SceneGraphBuilderDevice {
 
         let id = self.alloc_node_id();
         let origin = self.next_origin();
-        let clip_path = self.current_clip();
+        let clip_path = self
+            .current_clip()
+            .and_then(|clip| transform_clip_to_local(&clip, props.transform));
 
         self.nodes.push(SceneNode::VectorPath(VectorPathNode {
             id,
@@ -273,43 +276,70 @@ impl<'a> Device<'a> for SceneGraphBuilderDevice {
         if opacity <= 0.005 {
             return;
         }
-        let cache_key = image.cache_key();
-        let image_ref = if let Some(&existing_id) = self.image_cache.get(&cache_key) {
-            existing_id
-        } else {
-            let (width, height, stream) = match &image {
-                Image::Raster(r) => (r.width(), r.height(), r.stream()),
-                Image::Stencil(s) => (s.width(), s.height(), s.stream()),
-            };
 
-            let mime_type = detect_image_mime_type(&stream.filters()).to_owned();
-            let raw_bytes = stream.raw_data().into_owned();
+        let (pixel_w, pixel_h) = match &image {
+            Image::Raster(r) => (r.width(), r.height()),
+            Image::Stencil(s) => (s.width(), s.height()),
+        };
+        if pixel_w == 0 || pixel_h == 0 {
+            return;
+        }
 
-            let resource_id = ImageResourceId(self.next_image_id);
-            self.next_image_id += 1;
+        // `hayro-interpret` pre-scales `props.transform` by `(1/width, -1/height)` so it maps
+        // pixel coordinates `[0, width] x [0, height]` to page space. `ImageNode.transform` maps
+        // the unit square `[0, 1] x [0, 1]` to page space, so rescale back by `(width, height)`.
+        let unit_transform =
+            props.transform * Affine::scale_non_uniform(f64::from(pixel_w), f64::from(pixel_h));
 
-            self.extracted_images.push(ImageResource {
-                id: resource_id,
-                data: Arc::new(raw_bytes),
-                width,
-                height,
-                mime_type,
-            });
-            self.image_cache.insert(cache_key, resource_id);
-            resource_id
+        let image_ref = match &image {
+            Image::Raster(r) => {
+                let cache_key = image.cache_key();
+                if let Some(&existing_id) = self.image_cache.get(&cache_key) {
+                    existing_id
+                } else {
+                    let (res_w, res_h, mime_type, bytes) = extract_raster_image_data(r);
+                    let resource_id = ImageResourceId(self.next_image_id);
+                    self.next_image_id += 1;
+
+                    self.extracted_images.push(ImageResource {
+                        id: resource_id,
+                        data: Arc::new(bytes),
+                        width: res_w,
+                        height: res_h,
+                        mime_type,
+                    });
+                    self.image_cache.insert(cache_key, resource_id);
+                    resource_id
+                }
+            }
+            Image::Stencil(s) => {
+                let (res_w, res_h, mime_type, bytes) = extract_stencil_image_data(s);
+                let resource_id = ImageResourceId(self.next_image_id);
+                self.next_image_id += 1;
+
+                self.extracted_images.push(ImageResource {
+                    id: resource_id,
+                    data: Arc::new(bytes),
+                    width: res_w,
+                    height: res_h,
+                    mime_type,
+                });
+                resource_id
+            }
         };
 
         let id = self.alloc_node_id();
         let origin = self.next_origin();
-        let clip_path = self.current_clip();
-        let opacity = self.current_opacity();
+        let clip_path = self
+            .current_clip()
+            .and_then(|clip| transform_clip_to_local(&clip, unit_transform));
 
         self.nodes.push(SceneNode::Image(ImageNode {
             id,
             origin: Some(origin),
             dirty: false,
             image_ref,
-            transform: props.transform,
+            transform: unit_transform,
             clip_path,
             opacity,
         }));
@@ -371,6 +401,167 @@ fn convert_stroke(paint: Paint, props: &StrokeProps) -> StrokeStyle {
         miter_limit: f64::from(props.miter_limit),
         dash_pattern: props.dash_array.iter().map(|&d| f64::from(d)).collect(),
         dash_offset: f64::from(props.dash_offset),
+    }
+}
+
+fn transform_clip_to_local(page_clip: &BezPath, node_transform: Affine) -> Option<BezPath> {
+    let det = node_transform.determinant();
+    if !det.is_finite() || det.abs() <= 1e-12 {
+        return None;
+    }
+    let inv = node_transform.inverse();
+    let mut local = page_clip.clone();
+    local.apply_affine(inv);
+    let bbox = local.bounding_box();
+    if bbox.x0.is_finite() && bbox.y0.is_finite() && bbox.x1.is_finite() && bbox.y1.is_finite() {
+        Some(local)
+    } else {
+        None
+    }
+}
+
+fn is_pure_opaque_rgb_jpeg(stream: &hayro_interpret::hayro_syntax::object::Stream<'_>) -> bool {
+    let filters = stream.filters();
+    if filters.len() != 1 || filters[0] != Filter::DctDecode {
+        return false;
+    }
+    let dict = stream.dict();
+    if dict.contains_key(b"SMask")
+        || dict.contains_key(b"SMaskInData")
+        || dict.contains_key(b"Mask")
+        || dict.contains_key(b"Decode")
+    {
+        return false;
+    }
+    dict.get::<HayroName<'_>>(b"ColorSpace")
+        .is_some_and(|cs| cs.as_str() == "DeviceRGB")
+}
+
+fn extract_raster_image_data(
+    raster: &hayro_interpret::RasterImage<'_>,
+) -> (u32, u32, String, Vec<u8>) {
+    let stream = raster.stream();
+    if is_pure_opaque_rgb_jpeg(stream) {
+        return (
+            raster.width(),
+            raster.height(),
+            String::from("image/jpeg"),
+            stream.raw_data().into_owned(),
+        );
+    }
+
+    let mut decoded: Option<(u32, u32, Vec<u8>)> = None;
+    raster.with_rgba(
+        |img_data, alpha_opt| {
+            let (w, h, mut rgba) = match img_data {
+                ImageData::Rgb(rgb) => {
+                    let count = (rgb.width as usize).saturating_mul(rgb.height as usize);
+                    let mut buf = Vec::with_capacity(count.saturating_mul(4));
+                    for px in rgb.data.as_chunks::<3>().0 {
+                        buf.push(px[0]);
+                        buf.push(px[1]);
+                        buf.push(px[2]);
+                        buf.push(255);
+                    }
+                    (rgb.width, rgb.height, buf)
+                }
+                ImageData::Luma(luma) => {
+                    let count = (luma.width as usize).saturating_mul(luma.height as usize);
+                    let mut buf = Vec::with_capacity(count.saturating_mul(4));
+                    for &v in &luma.data {
+                        buf.push(v);
+                        buf.push(v);
+                        buf.push(v);
+                        buf.push(255);
+                    }
+                    (luma.width, luma.height, buf)
+                }
+            };
+
+            if let Some(alpha) = alpha_opt
+                && w > 0
+                && h > 0
+                && alpha.width > 0
+                && alpha.height > 0
+            {
+                if alpha.width == w && alpha.height == h {
+                    for (dst, &a) in rgba
+                        .as_chunks_mut::<4>()
+                        .0
+                        .iter_mut()
+                        .zip(alpha.data.iter())
+                    {
+                        dst[3] = a;
+                    }
+                } else {
+                    for y in 0..h {
+                        let sy = ((u64::from(y) * u64::from(alpha.height)) / u64::from(h))
+                            .min(u64::from(alpha.height - 1))
+                            as usize;
+                        for x in 0..w {
+                            let sx = ((u64::from(x) * u64::from(alpha.width)) / u64::from(w))
+                                .min(u64::from(alpha.width - 1))
+                                as usize;
+                            let a_idx = sy * alpha.width as usize + sx;
+                            if let Some(&a) = alpha.data.get(a_idx) {
+                                let dst_idx = ((y as usize) * (w as usize) + (x as usize)) * 4 + 3;
+                                if let Some(slot) = rgba.get_mut(dst_idx) {
+                                    *slot = a;
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+
+            if w > 0 && h > 0 && rgba.len() == (w as usize) * (h as usize) * 4 {
+                decoded = Some((w, h, rgba));
+            }
+        },
+        None,
+    );
+
+    if let Some((w, h, rgba)) = decoded {
+        (w, h, String::from("image/x-raw-rgba"), rgba)
+    } else {
+        let mime_type = detect_image_mime_type(&stream.filters()).to_owned();
+        let raw_bytes = stream.raw_data().into_owned();
+        (raster.width(), raster.height(), mime_type, raw_bytes)
+    }
+}
+
+fn extract_stencil_image_data(
+    stencil: &hayro_interpret::StencilImage<'_, '_>,
+) -> (u32, u32, String, Vec<u8>) {
+    let mut decoded: Option<(u32, u32, Vec<u8>)> = None;
+    stencil.with_stencil(
+        |luma, paint| {
+            let Paint::Solid(color) = convert_paint(paint);
+            let w = luma.width;
+            let h = luma.height;
+            let count = (w as usize).saturating_mul(h as usize);
+            let mut rgba = Vec::with_capacity(count.saturating_mul(4));
+            for &mask_a in &luma.data {
+                let eff_a = ((u16::from(color.a) * u16::from(mask_a)) / 255) as u8;
+                rgba.push(color.r);
+                rgba.push(color.g);
+                rgba.push(color.b);
+                rgba.push(eff_a);
+            }
+            if w > 0 && h > 0 && rgba.len() == count * 4 {
+                decoded = Some((w, h, rgba));
+            }
+        },
+        None,
+    );
+
+    if let Some((w, h, rgba)) = decoded {
+        (w, h, String::from("image/x-raw-rgba"), rgba)
+    } else {
+        let stream = stencil.stream();
+        let mime_type = detect_image_mime_type(&stream.filters()).to_owned();
+        let raw_bytes = stream.raw_data().into_owned();
+        (stencil.width(), stencil.height(), mime_type, raw_bytes)
     }
 }
 

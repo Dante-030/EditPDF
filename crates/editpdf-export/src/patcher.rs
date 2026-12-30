@@ -465,7 +465,8 @@ fn filter_stream_operations(
                         let pdf_pt = full * Point::ZERO;
                         let top_pt = full * Point::new(0.0, gstate.font_size.abs().max(1.0));
                         let eff_fs = (top_pt - pdf_pt).hypot().max(4.0);
-                        let page_pos = Point::new(pdf_pt.x - active_box.x0, active_box.y1 - pdf_pt.y);
+                        let page_pos =
+                            Point::new(pdf_pt.x - active_box.x0, active_box.y1 - pdf_pt.y);
                         if point_in_suppressed_text_rects(page_pos, eff_fs, suppressed_text_rects) {
                             suppressed = true;
                         }
@@ -496,9 +497,8 @@ fn filter_stream_operations(
     Ok((kept_ops, modified))
 }
 
-/// Surgically patches any Form XObjects referenced by `page_obj_id` (cloning before mutating so
-/// other pages sharing the same XObject are unaffected) to suppress modified/deleted text inside
-/// Form XObjects while preserving their background graphics.
+/// Surgically patches any Form XObjects (including nested Form XObjects) referenced by
+/// `page_obj_id`, cloning before mutating so other pages sharing the same XObject are unaffected.
 fn patch_page_form_xobjects(
     doc: &mut LopdfDocument,
     page_obj_id: ObjectId,
@@ -512,23 +512,57 @@ fn patch_page_form_xobjects(
         return Ok(());
     }
 
-    // Discover `Do` invocations and their CTM in the page content stream.
-    let invocations = collect_do_invocations(raw_page_stream, Affine::IDENTITY);
-    if invocations.is_empty() {
-        return Ok(());
-    }
-
     let page_resources = match doc.get_page_resources(page_obj_id) {
         Ok((Some(res), _)) => res.clone(),
         _ => return Ok(()),
     };
-    let xobj_dict = match page_resources.get(b"XObject") {
+
+    let mut active_stack = HashSet::new();
+    let replacements = patch_nested_form_xobjects(
+        doc,
+        raw_page_stream,
+        &page_resources,
+        origins_to_remove,
+        suppressed_text_rects,
+        active_box,
+        Affine::IDENTITY,
+        &[],
+        &mut active_stack,
+    )?;
+
+    for (name, new_id) in replacements {
+        doc.add_xobject(page_obj_id, name, new_id).map_err(|err| {
+            ExportError::PatchFailed(format!("failed to update patched Form XObject: {err}"))
+        })?;
+    }
+
+    Ok(())
+}
+
+#[allow(clippy::too_many_arguments)]
+fn patch_nested_form_xobjects(
+    doc: &mut LopdfDocument,
+    raw_stream: &[u8],
+    resources: &Dictionary,
+    origins_to_remove: &[StreamOrigin],
+    suppressed_text_rects: &[Rect],
+    active_box: Rect,
+    parent_ctm: Affine,
+    parent_xobj_path: &[u32],
+    active_stack: &mut HashSet<ObjectId>,
+) -> Result<Vec<(Vec<u8>, ObjectId)>, ExportError> {
+    let invocations = collect_do_invocations(raw_stream, parent_ctm);
+    if invocations.is_empty() {
+        return Ok(Vec::new());
+    }
+
+    let xobj_dict = match resources.get(b"XObject") {
         Ok(Object::Dictionary(d)) => d.clone(),
         Ok(Object::Reference(id)) => match doc.get_dictionary(*id) {
             Ok(d) => d.clone(),
-            Err(_) => return Ok(()),
+            Err(_) => return Ok(Vec::new()),
         },
-        _ => return Ok(()),
+        _ => return Ok(Vec::new()),
     };
 
     let mut replacements: Vec<(Vec<u8>, ObjectId)> = Vec::new();
@@ -538,68 +572,118 @@ fn patch_page_form_xobjects(
         let Ok(xobj_id) = xobj_dict.get(&name).and_then(Object::as_reference) else {
             continue;
         };
-        if !visited.insert(xobj_id) {
+        if !visited.insert(xobj_id) || !active_stack.insert(xobj_id) {
             continue;
         }
-        let Ok(stream) = doc.get_object(xobj_id).and_then(Object::as_stream) else {
-            continue;
+
+        let stream_clone = match doc.get_object(xobj_id).and_then(Object::as_stream) {
+            Ok(s) => s.clone(),
+            Err(_) => {
+                active_stack.remove(&xobj_id);
+                continue;
+            }
         };
-        let is_form = stream
+
+        let is_form = stream_clone
             .dict
             .get(b"Subtype")
             .and_then(Object::as_name)
             .is_ok_and(|s| s == b"Form");
         if !is_form {
+            active_stack.remove(&xobj_id);
             continue;
         }
 
-        let form_matrix = stream
+        let form_matrix = stream_clone
             .dict
             .get(b"Matrix")
             .ok()
             .and_then(|o| o.as_array().ok())
             .and_then(|arr| parse_matrix_operands(arr))
             .unwrap_or(Affine::IDENTITY);
-        let form_bytes = match stream.decompressed_content() {
+        let form_bytes = match stream_clone.decompressed_content() {
             Ok(b) => b,
-            Err(_) => continue,
+            Err(_) => {
+                active_stack.remove(&xobj_id);
+                continue;
+            }
         };
-        let xobj_path = vec![xobj_id.0];
+
+        let mut xobj_path = parent_xobj_path.to_vec();
+        xobj_path.push(xobj_id.0);
+        let combined_ctm = ctm * form_matrix;
+
+        let form_resources = match stream_clone.dict.get(b"Resources") {
+            Ok(Object::Dictionary(d)) => Some(d.clone()),
+            Ok(Object::Reference(id)) => doc.get_dictionary(*id).ok().cloned(),
+            _ => None,
+        };
+        let child_resources = form_resources.as_ref().unwrap_or(resources);
+        let child_replacements = patch_nested_form_xobjects(
+            doc,
+            &form_bytes,
+            child_resources,
+            origins_to_remove,
+            suppressed_text_rects,
+            active_box,
+            combined_ctm,
+            &xobj_path,
+            active_stack,
+        )?;
+
         let (kept_ops, modified) = filter_stream_operations(
             &form_bytes,
             origins_to_remove,
             &xobj_path,
             suppressed_text_rects,
             active_box,
-            ctm * form_matrix,
+            combined_ctm,
         )?;
-        if !modified {
+
+        active_stack.remove(&xobj_id);
+
+        if !modified && child_replacements.is_empty() {
             continue;
         }
 
-        let encoded = LopdfContent {
-            operations: kept_ops,
-        }
-        .encode()
-        .map_err(|err| {
-            ExportError::PatchFailed(format!("failed to encode patched Form XObject: {err}"))
-        })?;
+        let encoded = if modified {
+            LopdfContent {
+                operations: kept_ops,
+            }
+            .encode()
+            .map_err(|err| {
+                ExportError::PatchFailed(format!("failed to encode patched Form XObject: {err}"))
+            })?
+        } else {
+            form_bytes
+        };
 
-        let mut new_dict = stream.dict.clone();
+        let mut new_dict = stream_clone.dict.clone();
         new_dict.remove(b"Filter");
         new_dict.remove(b"DecodeParms");
         new_dict.remove(b"Length");
+
+        if !child_replacements.is_empty() {
+            let mut updated_res = child_resources.clone();
+            let mut updated_xobjs = match updated_res.get(b"XObject") {
+                Ok(Object::Dictionary(d)) => d.clone(),
+                Ok(Object::Reference(id)) => {
+                    doc.get_dictionary(*id).ok().cloned().unwrap_or_default()
+                }
+                _ => Dictionary::new(),
+            };
+            for (child_name, child_new_id) in child_replacements {
+                updated_xobjs.set(child_name, Object::Reference(child_new_id));
+            }
+            updated_res.set("XObject", Object::Dictionary(updated_xobjs));
+            new_dict.set("Resources", Object::Dictionary(updated_res));
+        }
+
         let new_id = doc.add_object(Stream::new(new_dict, encoded));
         replacements.push((name, new_id));
     }
 
-    for (name, new_id) in replacements {
-        doc.add_xobject(page_obj_id, name, new_id).map_err(|err| {
-            ExportError::PatchFailed(format!("failed to update patched Form XObject: {err}"))
-        })?;
-    }
-
-    Ok(())
+    Ok(replacements)
 }
 
 fn collect_do_invocations(raw_stream: &[u8], initial_ctm: Affine) -> Vec<(Vec<u8>, Affine)> {
@@ -633,7 +717,11 @@ fn collect_do_invocations(raw_stream: &[u8], initial_ctm: Affine) -> Vec<(Vec<u8
     out
 }
 
-fn collect_dirty_node_origins(nodes: &[SceneNode], parent_dirty: bool, out: &mut Vec<StreamOrigin>) {
+fn collect_dirty_node_origins(
+    nodes: &[SceneNode],
+    parent_dirty: bool,
+    out: &mut Vec<StreamOrigin>,
+) {
     for node in nodes {
         let is_dirty = parent_dirty || node.is_dirty();
         match node {
@@ -2652,7 +2740,7 @@ mod tests {
         let mut doc = Document::new_empty();
         doc.security.has_digital_signatures = true;
 
-        let exporter = PdfExporter::default();
+        let exporter = PdfExporter;
         let default_opts = SaveOptions::default();
         assert!(default_opts.embed_piece_info);
         assert!(default_opts.atomic_write);

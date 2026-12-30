@@ -11,11 +11,12 @@ use editpdf_import::{
     ImportOptions, extract_page_scene_graph, load_document, read_page_piece_info,
 };
 use editpdf_model::{
-    AddNodeCommand, AnchorPoint, BorderStyle, CellBorders, CellPadding, Color,
+    AddNodeCommand, AnchorPoint, BorderStyle, CellBorders, CellPadding, Color, DeleteNodeCommand,
     EditBezierPointCommand, EditTableCellCommand, EditTextCommand, EditableSubpath,
     InsertTableRowCommand, MoveNodeCommand, NodeId, Paint, Paragraph, ReflowMode,
-    ReorderPageCommand, ResizeTableColumnCommand, RotatePageCommand, SceneNode, StyleTextCommand,
-    TableCell, TableNode, TextAlign, TextBlockNode, TextRun, TextStyle, VectorPathNode,
+    ReorderPageCommand, ResizeTableColumnCommand, ResizeTextBlockCommand, RotatePageCommand,
+    SceneNode, StyleTextCommand, TableCell, TableNode, TextAlign, TextBlockNode, TextRun,
+    TextStyle, VectorPathNode, hit_test_page,
 };
 use editpdf_render::{compare_tiles, render_page_rgba};
 use kurbo::{Affine, Point, Rect};
@@ -661,10 +662,7 @@ fn edit_text_over_colored_background_emits_no_white_box() {
         .nodes
         .iter()
         .find_map(|n| match n {
-            SceneNode::TextBlock(tb) => Some((
-                tb.id,
-                tb.paragraphs[0].runs[0].style.clone(),
-            )),
+            SceneNode::TextBlock(tb) => Some((tb.id, tb.paragraphs[0].runs[0].style.clone())),
             _ => None,
         })
         .expect("extracted text block must exist");
@@ -720,7 +718,10 @@ fn import_preserves_original_font_style_and_exports_word_formatting() {
         "BaseFont" => "Times-BoldItalic",
     });
     let stream = b"0.8 0.1 0.1 rg BT /F1 18 Tf 30 140 Td (Styled Heading) Tj ET";
-    let content_id = pdf.add_object(lopdf::Stream::new(lopdf::Dictionary::new(), stream.to_vec()));
+    let content_id = pdf.add_object(lopdf::Stream::new(
+        lopdf::Dictionary::new(),
+        stream.to_vec(),
+    ));
     let page_id_obj = pdf.add_object(dictionary! {
         "Type" => "Page",
         "Parent" => pages_id,
@@ -761,8 +762,14 @@ fn import_preserves_original_font_style_and_exports_word_formatting() {
         .expect("extracted text block must exist");
 
     assert_eq!(extracted_style.font_family, "Times New Roman");
-    assert!(extracted_style.bold, "bold should be extracted from Times-BoldItalic");
-    assert!(extracted_style.italic, "italic should be extracted from Times-BoldItalic");
+    assert!(
+        extracted_style.bold,
+        "bold should be extracted from Times-BoldItalic"
+    );
+    assert!(
+        extracted_style.italic,
+        "italic should be extracted from Times-BoldItalic"
+    );
     assert!(
         (extracted_style.font_size - 18.0).abs() < 0.5,
         "font_size should be ~18pt, got {}",
@@ -863,5 +870,360 @@ fn nested_card_borders_and_invisible_layers_never_block_clicking_text() {
         matches!(card_hit, SceneNode::TextBlock(_)),
         "expected TextBlock on first click over card heading, got {}",
         card_hit.kind_name()
+    );
+}
+
+fn count_non_white_pixels(
+    tile: &editpdf_render::RenderedTile,
+    x0: u32,
+    y0: u32,
+    x1: u32,
+    y1: u32,
+) -> usize {
+    let mut count = 0usize;
+    let x1 = x1.min(tile.width);
+    let y1 = y1.min(tile.height);
+    for y in y0..y1 {
+        for x in x0..x1 {
+            let idx = ((y * tile.width + x) * 4) as usize;
+            let r = tile.pixels_rgba[idx];
+            let g = tile.pixels_rgba[idx + 1];
+            let b = tile.pixels_rgba[idx + 2];
+            if r < 245 || g < 245 || b < 245 {
+                count += 1;
+            }
+        }
+    }
+    count
+}
+
+#[test]
+fn resize_preexisting_text_box_width_reflows_and_suppresses_old_text() {
+    // Single wide line of pre-existing text spanning x ≈ 40..280, y ≈ 40..56 (PDF y = 350 on 400pt page).
+    let stream = b"0 0 0 rg BT /F1 14 Tf 40 350 Td (Alpha Beta Gamma Delta Epsilon) Tj ET";
+    let pdf_bytes = build_minimal_pdf(&[(400, 400, stream)]);
+
+    let mut doc =
+        load_document(pdf_bytes, &ImportOptions::default()).expect("load_document succeeds");
+    extract_page_scene_graph(&mut doc, 0, None).expect("extract_page_scene_graph succeeds");
+
+    let page_id = doc.pages[0].id;
+    let (tb_id, orig_bounds) = doc.pages[0]
+        .nodes
+        .iter()
+        .find_map(|n| match n {
+            SceneNode::TextBlock(tb) => Some((tb.id, n.bounds()?)),
+            _ => None,
+        })
+        .expect("pre-existing TextBlock must exist");
+
+    // Narrow the text box to 70pt wide so the words wrap onto multiple lines.
+    let narrowed = Rect::new(
+        orig_bounds.x0,
+        orig_bounds.y0,
+        orig_bounds.x0 + 70.0,
+        orig_bounds.y0 + 120.0,
+    );
+    doc.execute_command(Box::new(ResizeTextBlockCommand::new(
+        page_id, tb_id, narrowed,
+    )))
+    .expect("ResizeTextBlockCommand succeeds");
+
+    let exported = PdfExporter
+        .export_to_bytes(&doc, &SaveOptions::default())
+        .expect("export succeeds");
+    let rendered = render_page_rgba(Arc::new(exported), None, 0, 1.0).expect("renders cleanly");
+
+    // Old right-hand tail (x = 140..300, y = 30..70) must be completely white (suppressed).
+    let old_tail_ink = count_non_white_pixels(&rendered, 140, 30, 300, 70);
+    assert_eq!(
+        old_tail_ink, 0,
+        "narrowing a pre-existing text box must suppress the old wide text"
+    );
+
+    // Reflowed continuation lines below the original single line (x = 35..120, y = 62..150) must have ink.
+    let wrapped_ink = count_non_white_pixels(&rendered, 35, 62, 120, 150);
+    assert!(
+        wrapped_ink > 20,
+        "narrowed text box must reflow text onto subsequent lines (found {wrapped_ink} pixels)"
+    );
+
+    // Undo restores original bounds and clears suppressed_text_rects.
+    doc.undo().expect("undo succeeds");
+    let restored_bounds = doc.find_node(page_id, tb_id).unwrap().bounds().unwrap();
+    assert!((restored_bounds.width() - orig_bounds.width()).abs() < 1e-6);
+    assert!(doc.pages[0].suppressed_text_rects.is_empty());
+}
+
+#[test]
+fn extracted_clipped_and_non_jpeg_image_can_be_selected_moved_and_deleted() {
+    use lopdf::{Dictionary, Document as LopdfDoc, Object, Stream, dictionary};
+
+    // Build a PDF with:
+    // 1. An invisible text op (3 Tr) before the image so hayro's op count != lopdf's op count.
+    // 2. A raw/uncompressed (non-JPEG) 4x4 solid red RGB image XObject drawn at (40, 40) size 120x80
+    //    inside a clipping rectangle.
+    let mut ldoc = LopdfDoc::with_version("1.4");
+    let pages_id = ldoc.new_object_id();
+
+    let rgb_pixels: Vec<u8> = [220u8, 30, 30].repeat(4 * 4);
+    let img_dict = dictionary! {
+        "Type" => "XObject",
+        "Subtype" => "Image",
+        "Width" => 4,
+        "Height" => 4,
+        "ColorSpace" => "DeviceRGB",
+        "BitsPerComponent" => 8,
+    };
+    let img_id = ldoc.add_object(Stream::new(img_dict, rgb_pixels));
+
+    let font_id = ldoc.add_object(dictionary! {
+        "Type" => "Font",
+        "Subtype" => "Type1",
+        "BaseFont" => "Helvetica",
+    });
+
+    // Page height = 400. PDF rect x=40..160, y=280..360 -> top-down x=40..160, y=40..120.
+    let content_bytes = concat!(
+        "BT 3 Tr /F1 12 Tf 10 380 Td (InvisibleShift) Tj 0 Tr ET\n",
+        "q 30 270 140 100 re W n 120 0 0 80 40 280 cm /Im1 Do Q\n",
+    )
+    .as_bytes()
+    .to_vec();
+    let content_id = ldoc.add_object(Stream::new(Dictionary::new(), content_bytes));
+
+    let page_id_obj = ldoc.add_object(dictionary! {
+        "Type" => "Page",
+        "Parent" => pages_id,
+        "MediaBox" => vec![0.into(), 0.into(), 400.into(), 400.into()],
+        "Resources" => dictionary! {
+            "Font" => dictionary! { "F1" => font_id },
+            "XObject" => dictionary! { "Im1" => img_id },
+        },
+        "Contents" => content_id,
+    });
+    ldoc.objects.insert(
+        pages_id,
+        Object::Dictionary(dictionary! {
+            "Type" => "Pages",
+            "Kids" => vec![Object::Reference(page_id_obj)],
+            "Count" => 1,
+        }),
+    );
+    let catalog_id = ldoc.add_object(dictionary! {
+        "Type" => "Catalog",
+        "Pages" => pages_id,
+    });
+    ldoc.trailer.set("Root", catalog_id);
+
+    let mut pdf_bytes = Vec::new();
+    ldoc.save_to(&mut pdf_bytes).expect("save test pdf");
+
+    let mut doc =
+        load_document(pdf_bytes, &ImportOptions::default()).expect("load_document succeeds");
+    extract_page_scene_graph(&mut doc, 0, None).expect("extract_page_scene_graph succeeds");
+
+    let page = &doc.pages[0];
+    let page_id = page.id;
+
+    // 1. Selecting the clipped image at its center (100, 80) must hit the ImageNode!
+    let hit_id = hit_test_page(page, Point::new(100.0, 80.0))
+        .expect("clicking center of clipped image must hit it");
+    let hit_node = page.node(hit_id).expect("node exists");
+    assert!(
+        matches!(hit_node, SceneNode::Image(_)),
+        "expected ImageNode hit, got {}",
+        hit_node.kind_name()
+    );
+    let bounds = hit_node.bounds().expect("image has bounds");
+    assert!(
+        (bounds.width() - 120.0).abs() < 2.0 && (bounds.height() - 80.0).abs() < 2.0,
+        "image bounds must match full 120x80 pt size, got {:?}",
+        bounds
+    );
+
+    // 2. Moving the non-JPEG image down by 160pt must succeed, render at the new position,
+    //    and completely clear the old position!
+    doc.execute_command(Box::new(MoveNodeCommand::new(page_id, hit_id, 0.0, 160.0)))
+        .expect("move image succeeds");
+
+    let moved_pdf = PdfExporter
+        .export_to_bytes(&doc, &SaveOptions::default())
+        .expect("exporting moved non-JPEG image must succeed");
+    let moved_tile = render_page_rgba(Arc::new(moved_pdf), None, 0, 1.0).expect("renders cleanly");
+
+    let old_pos_ink = count_non_white_pixels(&moved_tile, 42, 42, 158, 118);
+    assert_eq!(
+        old_pos_ink, 0,
+        "moving an extracted image must suppress the original image at its old position"
+    );
+    let new_pos_ink = count_non_white_pixels(&moved_tile, 42, 202, 158, 278);
+    assert!(
+        new_pos_ink > 5000,
+        "moved image must render at its new position (found {new_pos_ink} pixels)"
+    );
+
+    // 3. Deleting the image must remove it completely from the page!
+    doc.execute_command(Box::new(DeleteNodeCommand::new(page_id, hit_id)))
+        .expect("delete image succeeds");
+
+    let deleted_pdf = PdfExporter
+        .export_to_bytes(&doc, &SaveOptions::default())
+        .expect("exporting after deleting image must succeed");
+    let deleted_tile =
+        render_page_rgba(Arc::new(deleted_pdf), None, 0, 1.0).expect("renders cleanly");
+
+    let remaining_ink = count_non_white_pixels(&deleted_tile, 0, 0, 400, 400);
+    assert_eq!(
+        remaining_ink, 0,
+        "deleting an extracted image must leave zero leftover pixels on the page"
+    );
+}
+
+#[test]
+fn moving_detected_table_leaves_no_ghost_grid_at_original_position() {
+    // Build a PDF containing:
+    // 1. An invisible text op (3 Tr) before the table so hayro's op index != lopdf's op index.
+    // 2. A 2x2 vector-grid table at top-down x=50..250, y=50..110 (PDF y=290..350 on 400pt page).
+    let stream = concat!(
+        "BT 3 Tr /F1 12 Tf 10 380 Td (InvisibleOffset) Tj 0 Tr ET\n",
+        "0 0 0 RG 1.5 w\n",
+        // Horizontal lines at PDF y = 350, 320, 290
+        "50 350 m 250 350 l S\n",
+        "50 320 m 250 320 l S\n",
+        "50 290 m 250 290 l S\n",
+        // Vertical lines at PDF x = 50, 150, 250
+        "50 350 m 50 290 l S\n",
+        "150 350 m 150 290 l S\n",
+        "250 350 m 250 290 l S\n",
+        // Cell text
+        "0 0 0 rg\n",
+        "BT /F1 11 Tf 60 330 Td (R0C0) Tj ET\n",
+        "BT /F1 11 Tf 160 330 Td (R0C1) Tj ET\n",
+        "BT /F1 11 Tf 60 300 Td (R1C0) Tj ET\n",
+        "BT /F1 11 Tf 160 300 Td (R1C1) Tj ET\n",
+    );
+
+    let pdf_bytes = build_minimal_pdf(&[(400, 400, stream.as_bytes())]);
+    let mut doc =
+        load_document(pdf_bytes, &ImportOptions::default()).expect("load_document succeeds");
+    extract_page_scene_graph(&mut doc, 0, None).expect("extract_page_scene_graph succeeds");
+
+    let page_id = doc.pages[0].id;
+    let table_id = doc.pages[0]
+        .nodes
+        .iter()
+        .find_map(|n| match n {
+            SceneNode::Table(t) => Some(t.id),
+            _ => None,
+        })
+        .expect("2x2 vector grid must be detected as a TableNode");
+
+    // Move the table down by 180pt (from y=50..110 to y=230..290).
+    doc.execute_command(Box::new(MoveNodeCommand::new(
+        page_id, table_id, 0.0, 180.0,
+    )))
+    .expect("moving table succeeds");
+
+    let exported = PdfExporter
+        .export_to_bytes(&doc, &SaveOptions::default())
+        .expect("exporting moved table succeeds");
+    let rendered = render_page_rgba(Arc::new(exported), None, 0, 1.0).expect("renders cleanly");
+
+    // CRITICAL: Original table area (x=40..260, y=40..120) must have ZERO ghost lines or text!
+    let ghost_ink = count_non_white_pixels(&rendered, 40, 40, 260, 120);
+    assert_eq!(
+        ghost_ink, 0,
+        "moving a table must NOT leave an empty ghost table/grid at its original position"
+    );
+
+    // New table area (x=45..255, y=225..295) must contain the moved table's grid lines and text!
+    let moved_ink = count_non_white_pixels(&rendered, 45, 225, 255, 295);
+    assert!(
+        moved_ink > 300,
+        "moved table must render at its new position (found {moved_ink} pixels)"
+    );
+}
+
+#[test]
+fn piece_info_reopen_preserves_untouched_text_blocks_on_same_page() {
+    let stream = concat!(
+        "0 0 0 rg\n",
+        "BT /F1 16 Tf 40 340 Td (Original Heading) Tj ET\n",
+        "BT /F1 12 Tf 40 200 Td (Untouched Body Paragraph) Tj ET\n",
+    );
+    let pdf_bytes = build_minimal_pdf(&[(400, 400, stream.as_bytes())]);
+
+    let mut doc =
+        load_document(pdf_bytes, &ImportOptions::default()).expect("load_document succeeds");
+    extract_page_scene_graph(&mut doc, 0, None).expect("extract succeeds");
+
+    let page_id = doc.pages[0].id;
+    let heading_id = doc.pages[0]
+        .nodes
+        .iter()
+        .find_map(|n| match n {
+            SceneNode::TextBlock(tb)
+                if tb
+                    .paragraphs
+                    .iter()
+                    .any(|p| p.runs.iter().any(|r| r.text.contains("Original Heading"))) =>
+            {
+                Some(tb.id)
+            }
+            _ => None,
+        })
+        .expect("Original Heading TextBlock must exist");
+
+    // Edit ONLY the heading and save with PieceInfo enabled.
+    let new_paras = vec![Paragraph {
+        runs: vec![TextRun {
+            text: String::from("Modified Heading"),
+            style: TextStyle {
+                font_size: 16.0,
+                ..TextStyle::default()
+            },
+        }],
+        ..Paragraph::default()
+    }];
+    doc.execute_command(Box::new(EditTextCommand::new(
+        page_id, heading_id, new_paras,
+    )))
+    .expect("edit heading succeeds");
+
+    let saved_pdf = PdfExporter
+        .export_to_bytes(&doc, &SaveOptions::default())
+        .expect("export with PieceInfo succeeds");
+
+    // Reopen the saved PDF and extract the page scene graph again.
+    let mut reopened =
+        load_document(saved_pdf, &ImportOptions::default()).expect("reopen succeeds");
+    extract_page_scene_graph(&mut reopened, 0, None).expect("re-extract succeeds");
+
+    let page = &reopened.pages[0];
+    let all_texts: Vec<String> = page
+        .nodes
+        .iter()
+        .filter_map(|n| match n {
+            SceneNode::TextBlock(tb) => Some(
+                tb.paragraphs
+                    .iter()
+                    .flat_map(|p| p.runs.iter())
+                    .map(|r| r.text.as_str())
+                    .collect::<String>(),
+            ),
+            _ => None,
+        })
+        .collect();
+
+    assert!(
+        all_texts.iter().any(|t| t.contains("Modified Heading")),
+        "reopened page must retain Modified Heading, got: {all_texts:?}"
+    );
+    assert!(
+        all_texts
+            .iter()
+            .any(|t| t.contains("Untouched Body Paragraph")),
+        "reopened page must NOT drop untouched TextBlocks when PieceInfo is present, got: {all_texts:?}"
     );
 }
