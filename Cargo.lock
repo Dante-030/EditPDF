@@ -1006,7 +1006,7 @@ dependencies = [
 
 [[package]]
 name = "editpdf-app"
-version = "0.1.1"
+version = "0.1.2"
 dependencies = [
  "editpdf-export",
  "editpdf-import",
@@ -1023,7 +1023,7 @@ dependencies = [
 
 [[package]]
 name = "editpdf-export"
-version = "0.1.1"
+version = "0.1.2"
 dependencies = [
  "editpdf-import",
  "editpdf-model",
@@ -1038,7 +1038,7 @@ dependencies = [
 
 [[package]]
 name = "editpdf-import"
-version = "0.1.1"
+version = "0.1.2"
 dependencies = [
  "editpdf-model",
  "hayro-interpret",
@@ -1051,7 +1051,7 @@ dependencies = [
 
 [[package]]
 name = "editpdf-model"
-version = "0.1.1"
+version = "0.1.2"
 dependencies = [
  "kurbo",
  "serde",
@@ -1060,7 +1060,7 @@ dependencies = [
 
 [[package]]
 name = "editpdf-render"
-version = "0.1.1"
+version = "0.1.2"
 dependencies = [
  "crossbeam-channel",
  "editpdf-model",
@@ -1074,7 +1074,7 @@ dependencies = [
 
 [[package]]
 name = "editpdf-text"
-version = "0.1.1"
+version = "0.1.2"
 dependencies = [
  "editpdf-model",
  "fontique 0.14.0",

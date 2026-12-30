@@ -12,7 +12,7 @@ try {
 
     $DistDir = Join-Path $RepoRoot "dist"
     $StagingDir = Join-Path $DistDir "staging"
-    $ZipPath = Join-Path $DistDir "EditPDF-v0.1.1-windows-x86_64.zip"
+    $ZipPath = Join-Path $DistDir "EditPDF-v0.1.2-windows-x86_64.zip"
     $ExePath = Join-Path $RepoRoot "target\release\editpdf-app.exe"
 
     if (-not (Test-Path $ExePath)) {
